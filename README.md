@@ -7,6 +7,7 @@
 > - **Privacy-Safe Release Decision Logging (`NotchDecisionLog.swift`):** Logs state transitions to a `0600` rotating log with allowlisted codes and truncated IDs only (zero prompt/answer/path text).
 > - **Closed-Notch Media Text (`ClosedMediaText.swift`) & Regression Suite (`tests/`):** Adds track title/artist display and progress bar on the closed notch plus standalone Swift/Python regression checks for layout, IME composition, keyboard focus, question revival, routing, and hooks.
 > - **Multi-Agent Hook Audit Standard ([docs/MULTI_AGENT_AUDIT_CHECKLIST.md](docs/MULTI_AGENT_AUDIT_CHECKLIST.md)):** Documents the 6-point operational audit standard (live-environment parity, 3-tier artifact consistency, consumer truth tables, replay regressions, display vs. action risk separation, and a 2-round AI review severity gate) used to maintain this setup.
+> - **Notch MCP & Hook Bridge ([extras/notch-mcp-bridge/](extras/notch-mcp-bridge/)):** Includes the owner-verified UNIX socket client (`clangnotch_socket.py`), CLI hook forwarder (`agy_notch.py`), and stdio MCP server (`agy_notch_mcp.py`, `ask_user_via_notch`) that lets any MCP-compatible coding agent send interactive questions directly to the MacBook notch.
 
 <p align="center">
   <img src="icon.png" width="128" alt="ClangNotch icon">
