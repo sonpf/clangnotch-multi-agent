@@ -5,12 +5,21 @@ import SwiftUI
 /// lower copy; an odd one left over sits in the middle of the outermost column, so the
 /// shape stays symmetric top to bottom. No backing discs: every icon is ringed in black,
 /// which cuts it out of the copies behind it.
+/// Official Antigravity (agy) icon for agy sessions (2026-11-21).
+struct GeminiSparkleIcon: View {
+    var body: some View {
+        Image("AgyIcon").resizable()
+    }
+}
+
 struct ClosedAgentIconStack: View {
-    enum Agent { case claude, codex }
+    enum Agent { case claude, codex, gemini }
 
     let agent: Agent
     /// Working sessions of this agent; 1 draws the plain icon.
     let count: Int
+    /// Optional per-copy agent list (front icon first); when empty, every copy uses `agent`.
+    var agents: [Agent] = []
     /// 아이콘 모자: the front icon's hat, then one per copy in order; empty draws none.
     var hats: [ClaudeIconHat?] = []
     /// Copies spread toward the leading edge (left wing) or the trailing edge (right wing).
@@ -55,7 +64,7 @@ struct ClosedAgentIconStack: View {
             // Outermost first, so each nearer icon lands on top of the ones behind it.
             ForEach(copies.reversed()) { copy in
                 let column = CGFloat(copy.column)
-                icon(outlined: true)
+                icon(for: iconAgent(at: copy.id), outlined: true)
                     .scaleEffect(max(0.6, 1 - 0.1 * column))
                     .opacity(max(0.45, 1 - 0.15 * column))
                     .offset(x: (spreadsLeading ? -1 : 1) * Self.columnStep * column,
@@ -81,7 +90,7 @@ struct ClosedAgentIconStack: View {
             }
             // The lone icon keeps its soft glow; on a stack the glow would wrap the black
             // ring too and swell into an orange blob behind the front icon.
-            icon(outlined: count > 1)
+            icon(for: iconAgent(at: 0), outlined: count > 1)
                 .shadow(color: glowColor.opacity(count > 1 ? 0 : 0.6), radius: 3)
             if let hat = hat(at: 0) {
                 ClaudeIconHatView(hat: hat, iconSize: Self.iconSize)
@@ -98,6 +107,10 @@ struct ClosedAgentIconStack: View {
                    value: hats)
     }
 
+    private func iconAgent(at index: Int) -> Agent {
+        agents.indices.contains(index) ? agents[index] : agent
+    }
+
     private func hat(at index: Int) -> ClaudeIconHat? {
         hats.indices.contains(index) ? hats[index] : nil
     }
@@ -107,30 +120,35 @@ struct ClosedAgentIconStack: View {
     }
 
     @ViewBuilder
-    private func icon(outlined: Bool) -> some View {
+    private func icon(for target: Agent, outlined: Bool) -> some View {
+        let img = base(for: target)
         ZStack {
             if outlined {
                 // A ring in the notch's own dark/light around the silhouette: eight offset copies, like a text stroke.
                 ForEach(0..<8, id: \.self) { step in
                     let angle = Double(step) * .pi / 4
-                    base.renderingMode(.template)
+                    img.renderingMode(.template)
                         .foregroundColor(NotchPalette.inkInverse)
                         .frame(width: Self.iconSize, height: Self.iconSize)
                         .offset(x: cos(angle) * 1.2, y: sin(angle) * 1.2)
                 }
             }
-            switch agent {
-            case .claude:
-                base.frame(width: Self.iconSize, height: Self.iconSize)
+            switch target {
+            case .claude, .gemini:
+                img.frame(width: Self.iconSize, height: Self.iconSize)
             case .codex:
-                base.renderingMode(.template)
+                img.renderingMode(.template)
                     .foregroundColor(NotchPalette.ink)
                     .frame(width: Self.iconSize, height: Self.iconSize)
             }
         }
     }
 
-    private var base: Image {
-        Image(agent == .claude ? "ClaudeIcon" : "ChatGPTIcon").resizable()
+    private func base(for target: Agent) -> Image {
+        switch target {
+        case .claude: Image("ClaudeIcon").resizable()
+        case .codex: Image("ChatGPTIcon").resizable()
+        case .gemini: Image("AgyIcon").resizable()
+        }
     }
 }

@@ -112,3 +112,72 @@ struct ToolChange: Equatable {
         return ToolChange(file: file, lines: Array(lines.prefix(maxLines)))
     }
 }
+
+/// One question's answer from the notch, kept by the question's index so two questions with the
+/// same wording never share an answer: the picked options, or typed text for a question without
+/// options (Codex `request_user_input_async` may leave them out, 2026-11-17).
+struct AgentAnswer: Equatable {
+    var options: [Int] = []
+    var text: String? = nil
+
+    /// What goes back for `question`: the picked labels, or the typed text without the spaces and
+    /// line breaks around it. Nil while unanswered; whitespace alone is no answer.
+    func value(for question: AgentInputQuestion) -> String? {
+        if question.options.isEmpty {
+            let typed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return typed.isEmpty ? nil : typed
+        }
+        let labels = options.sorted().filter { question.options.indices.contains($0) }.map { question.options[$0].label }
+        return labels.isEmpty ? nil : labels.joined(separator: ", ")
+    }
+
+    /// The one picked option, for the terminal's "N. " number; nil for typed text or several picks.
+    func option(for question: AgentInputQuestion) -> Int? {
+        guard !question.options.isEmpty, options.count == 1, let only = options.first,
+              question.options.indices.contains(only) else { return nil }
+        return only
+    }
+}
+
+/// Claude's hook addresses answers by question text, not by index. Reject ambiguous requests
+/// rather than silently merging answers. Keep the original questions in the hook payload.
+enum ClaudeQuestionAnswers {
+    static func supports(_ questions: [AgentInputQuestion]) -> Bool {
+        !questions.isEmpty && Set(questions.map(\.question)).count == questions.count &&
+        questions.allSatisfy { question in
+            !question.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            Set(question.options.map(\.label)).count == question.options.count
+        }
+    }
+
+    static func value(_ answer: AgentAnswer, for question: AgentInputQuestion) -> String? {
+        if let text = answer.text {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard question.multiSelect || answer.options.count <= 1,
+              answer.options.allSatisfy({ question.options.indices.contains($0) }) else { return nil }
+        return answer.value(for: question)
+    }
+
+    static func payload(input: [String: Any], questions: [AgentInputQuestion], answers: [String: Any], hookEvent: String = "PermissionRequest") -> Data? {
+        guard supports(questions), Set(answers.keys) == Set(questions.map(\.question)) else { return nil }
+        var normalized: [String: String] = [:]
+        for question in questions {
+            guard let text = answers[question.question] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            normalized[question.question] = text
+        }
+        var updated = input
+        updated["answers"] = normalized
+        let output: [String: Any]
+        switch hookEvent {
+        case "PreToolUse":
+            output = ["hookEventName": hookEvent, "permissionDecision": "allow", "updatedInput": updated]
+        case "PermissionRequest":
+            output = ["hookEventName": hookEvent, "decision": ["behavior": "allow", "updatedInput": updated]]
+        default: return nil
+        }
+        return try? JSONSerialization.data(withJSONObject: ["hookSpecificOutput": output])
+    }
+}

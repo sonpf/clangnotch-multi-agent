@@ -28,19 +28,23 @@ struct SessionDetailView: View {
     @State private var pickedStepID: String?
 
     private var accent: Color {
-        target.agent == .codex ? Color(red: 0.2, green: 0.5, blue: 1.0) : Color(red: 0.9, green: 0.4, blue: 0.1)
+        switch target.agent {
+        case .codex: Color(red: 0.2, green: 0.5, blue: 1.0)
+        case .gemini: Color(red: 0.06, green: 0.84, blue: 0.63)
+        case .claude: Color(red: 0.9, green: 0.4, blue: 0.1)
+        }
     }
 
     private var cwd: String {
         switch target.agent {
-        case .claude: manager.sessionStates[target.sessionId]?.cwd ?? ""
+        case .claude, .gemini: manager.sessionStates[target.sessionId]?.cwd ?? ""
         case .codex: codexManager.availableSessions.first { $0.id == target.sessionId }?.cwd ?? ""
         }
     }
 
     private var isActive: Bool {
         switch target.agent {
-        case .claude: manager.sessionStates[target.sessionId]?.isActive == true
+        case .claude, .gemini: manager.sessionStates[target.sessionId]?.isActive == true
         case .codex: codexManager.sessionStates[target.sessionId]?.isActive == true
         }
     }
@@ -48,7 +52,7 @@ struct SessionDetailView: View {
     /// Oldest first, the running ones last — the order they happened in.
     private var steps: [SessionStep] {
         switch target.agent {
-        case .claude:
+        case .claude, .gemini:
             guard let state = manager.sessionStates[target.sessionId] else { return [] }
             return (state.recentTools.reversed() + state.activeTools).map {
                 SessionStep(id: $0.id, name: $0.displayName, argument: $0.argument,
@@ -111,10 +115,13 @@ struct SessionDetailView: View {
             .help(L("세션 목록으로", "Back to sessions"))
 
             Group {
-                if target.agent == .claude {
+                switch target.agent {
+                case .claude:
                     Image("ClaudeIcon").resizable()
-                } else {
+                case .codex:
                     Image("ChatGPTIcon").resizable().foregroundColor(NotchPalette.ink)
+                case .gemini:
+                    GeminiSparkleIcon()
                 }
             }
             .frame(width: 14, height: 14)
@@ -124,7 +131,7 @@ struct SessionDetailView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(NotchPalette.ink)
                     .lineLimit(1)
-                Text(target.agent == .claude ? "Claude Code" : "Codex")
+                Text(target.agent == .claude ? "Claude Code" : target.agent == .gemini ? "Antigravity (agy)" : "Codex")
                     .font(.system(size: 10))
                     .foregroundColor(NotchPalette.ink.opacity(0.5))
             }
@@ -155,7 +162,7 @@ struct SessionDetailView: View {
     /// the size a status line last reported for its model (`ClaudeCodeManager.contextWindow`).
     private var context: (used: Int, limit: Int)? {
         switch target.agent {
-        case .claude:
+        case .claude, .gemini:
             return manager.contextUse(for: target.sessionId)
         case .codex:
             guard let usage = codexManager.sessionStates[target.sessionId]?.tokenUsage,

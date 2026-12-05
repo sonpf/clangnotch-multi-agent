@@ -14,10 +14,15 @@ enum ClaudeQuestionHooks {
         }
 
         let marker = "# ClangNotch AskUserQuestion"
-        let command = "curl -s --connect-timeout 0.2 --max-time 1 -X POST http://127.0.0.1:\(port)/claude-hook -H 'Content-Type: application/json' --data-binary @- >/dev/null 2>&1 || true \(marker)"
+        let lifecycleCommand = "curl -s --connect-timeout 0.2 --max-time 1 -X POST http://127.0.0.1:\(port)/claude-hook -H 'Content-Type: application/json' --data-binary @- >/dev/null 2>&1 || true \(marker)"
         var hooks = settings["hooks"] as? [String: Any] ?? [:]
         var changed = false
         for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+            let isQuestion = event == "PreToolUse"
+            let command = isQuestion
+                ? "curl -s --connect-timeout 0.2 --max-time 600 -X POST http://127.0.0.1:\(port)/question-hook -H 'Content-Type: application/json' --data-binary @- 2>/dev/null || true \(marker)"
+                : lifecycleCommand
+            let timeout = isQuestion ? 605 : 2
             var groups = hooks[event] as? [[String: Any]] ?? []
             var installed = false
             for index in groups.indices where groups[index]["matcher"] as? String == "AskUserQuestion" {
@@ -25,15 +30,16 @@ enum ClaudeQuestionHooks {
                 for handler in handlers.indices {
                     guard let current = handlers[handler]["command"] as? String, current.hasSuffix(marker) else { continue }
                     installed = true
-                    if current != command {
+                    if current != command || handlers[handler]["timeout"] as? Int != timeout {
                         handlers[handler]["command"] = command
+                        handlers[handler]["timeout"] = timeout
                         groups[index]["hooks"] = handlers
                         changed = true
                     }
                 }
             }
             if !installed {
-                groups.append(["matcher": "AskUserQuestion", "hooks": [["type": "command", "command": command]]])
+                groups.append(["matcher": "AskUserQuestion", "hooks": [["type": "command", "command": command, "timeout": timeout]]])
                 changed = true
             }
             hooks[event] = groups

@@ -27,6 +27,19 @@ struct ClaudeSession: Identifiable, Codable, Equatable {
     /// the reverse tunnel, not by a local JSONL). nil for every local session.
     var remoteHost: String? = nil
 
+    /// The `ideName` of an Antigravity CLI (agy, Gemini) conversation in a terminal on this Mac, driven only by the
+    /// hook events agy_notch.py posts to `/agy-hook` (no JSONL, no ~/.claude/sessions record). `pid` is agy's.
+    static let agyIDEName = "Gemini CLI"
+    var isAgy: Bool { ideName == Self.agyIDEName }
+    /// Whether a ClaudeCodeManager session id (a `sessionStates` key) belongs to an agy row. The id
+    /// is "<ideName>:<folder>", so this holds even before the row shows in `availableSessions`
+    /// (2026-11-26: the menu bar counted such a row as Claude).
+    static func isAgyId(_ id: String) -> Bool { id.hasPrefix(agyIDEName + ":") }
+    /// The cmux tab (surface) and workspace an agy conversation runs in, from its hooks' environment or its notch
+    /// question; used to land on that exact tab.
+    var agySurfaceId: String? = nil
+    var agyWorkspaceId: String? = nil
+
     /// Derived from workspace path for project JSONL lookup
     /// Claude Code uses path with "/" replaced by "-" as the project directory name
     var projectKey: String? {
@@ -323,4 +336,96 @@ struct ClaudeCodeState: Equatable {
     /// True when the session is actively processing (thinking, running tools, or waiting
     /// on its subagents)
     var isActive: Bool { turnStartTime != nil || isThinking || hasActiveTools || !subagents.isEmpty }
+}
+
+/// agy's notch question tool (agy_notch_mcp.py) <-> the question card, 2026-11-21. Request: {conversationId, requestId,
+/// pid, workspaceId, surfaceId, questions: [{id, question, options: [text], multiSelect}]}. Answer: {requestId,
+/// conversationId, answers: [{id, answer: text or [text]}]}; empty `answers` means "not answered here" (time out, gave
+/// up, the notch hidden), and the tool falls back to agy's own question. Only what the user picked or typed is sent.
+enum AgyQuestionAnswers {
+    struct Request: Equatable {
+        let conversationId: String
+        let requestId: String
+        let pid: Int
+        let workspaceId: String?
+        let surfaceId: String?
+        let ids: [String]
+        /// The AskUserQuestion shape the card reads.
+        let input: [String: Any]
+
+        static func == (a: Request, b: Request) -> Bool {
+            a.conversationId == b.conversationId && a.requestId == b.requestId && a.pid == b.pid && a.ids == b.ids
+                && a.workspaceId == b.workspaceId && a.surfaceId == b.surfaceId
+                && NSDictionary(dictionary: a.input) == NSDictionary(dictionary: b.input)
+        }
+    }
+
+    static func uuid(_ value: Any?) -> String? {
+        guard let text = value as? String, UUID(uuidString: text) != nil else { return nil }
+        return text
+    }
+
+    /// A well-formed request whose questions the card can answer unambiguously, else nil.
+    static func parse(_ data: Data) -> Request? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let conversation = json["conversationId"] as? String, !conversation.trimmingCharacters(in: .whitespaces).isEmpty,
+              let requestId = json["requestId"] as? String, !requestId.trimmingCharacters(in: .whitespaces).isEmpty,
+              let pid = json["pid"] as? Int, pid > 1,
+              let raw = json["questions"] as? [[String: Any]], !raw.isEmpty, raw.count <= 10 else { return nil }
+        var ids: [String] = []
+        var questions: [[String: Any]] = []
+        for entry in raw {
+            guard let id = entry["id"] as? String, !id.trimmingCharacters(in: .whitespaces).isEmpty, !ids.contains(id),
+                  let question = entry["question"] as? String,
+                  let options = (entry["options"] ?? []) as? [String] else { return nil }
+            ids.append(id)
+            questions.append(["question": question, "header": "Gemini",
+                              "options": options.map { ["label": $0, "description": ""] },
+                              "multiSelect": entry["multiSelect"] as? Bool ?? false])
+        }
+        let input: [String: Any] = ["questions": questions]
+        guard ClaudeQuestionAnswers.supports(ClaudeInputRequest(id: requestId, input: input).questions) else { return nil }
+        return Request(conversationId: conversation, requestId: requestId, pid: pid,
+                       workspaceId: uuid(json["workspaceId"]), surfaceId: uuid(json["surfaceId"]), ids: ids, input: input)
+    }
+
+    /// The card's answers by question index, kept as the card made them (`AgentAnswer`): picked options go back as
+    /// their labels (a list for a multi-select question, one label otherwise), typed text as the text, trimmed. Typed
+    /// text is never split into options, even "A, B". nil while any question is unanswered.
+    static func payload(_ request: Request, answers: [Int: AgentAnswer]) -> Data? {
+        let questions = ClaudeInputRequest(id: request.requestId, input: request.input).questions
+        guard questions.count == request.ids.count, Set(answers.keys) == Set(questions.indices) else { return nil }
+        var out: [[String: Any]] = []
+        for (index, question) in questions.enumerated() {
+            guard let answer = answers[index] else { return nil }
+            if let typed = answer.text {
+                let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                out.append(["id": request.ids[index], "answer": text])
+                continue
+            }
+            let picked = answer.options.sorted()
+            guard !picked.isEmpty, picked.allSatisfy(question.options.indices.contains),
+                  question.multiSelect || picked.count == 1 else { return nil }
+            let labels = picked.map { question.options[$0].label }
+            out.append(["id": request.ids[index], "answer": question.multiSelect ? labels as Any : labels[0] as Any])
+        }
+        return try? JSONSerialization.data(withJSONObject: ["requestId": request.requestId,
+                                                             "conversationId": request.conversationId, "answers": out])
+    }
+
+    static func empty(_ request: Request) -> Data {
+        (try? JSONSerialization.data(withJSONObject: ["requestId": request.requestId,
+                                                      "conversationId": request.conversationId, "answers": []])) ?? Data()
+    }
+}
+
+/// The cmux CLI commands that land on one tab: its workspace first, then the tab (cmux calls it a panel). 2026-11-21.
+enum CmuxJump {
+    static func commands(cli: String, surface: String, workspace: String?) -> [[String]] {
+        guard UUID(uuidString: surface) != nil else { return [] }
+        guard let workspace, UUID(uuidString: workspace) != nil else { return [[cli, "focus-panel", "--panel", surface]] }
+        return [[cli, "select-workspace", "--workspace", workspace],
+                [cli, "focus-panel", "--panel", surface, "--workspace", workspace]]
+    }
 }

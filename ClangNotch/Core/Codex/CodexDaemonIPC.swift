@@ -6,10 +6,13 @@ import Foundation
 /// over the Unix socket, no auth. Codex marks this API experimental. The Codex app's own
 /// threads are not here; those go through `CodexAppIPC`.
 enum CodexDaemonIPC {
+    /// Only there while the shared daemon runs; a TUI that runs its own server has none.
+    static let defaultSocketPath = NSHomeDirectory() + "/.codex/app-server-control/app-server-control.sock"
+
     /// Answers a terminal thread's pending `request_user_input`. `labels` are the picked option
     /// labels in question order. Blocks; call off the main thread.
     static func answerQuestion(threadId: String, callId: String, labels: [String],
-                               socketPath: String = NSHomeDirectory() + "/.codex/app-server-control/app-server-control.sock") -> CodexAppIPC.Outcome {
+                               socketPath: String = defaultSocketPath) -> CodexAppIPC.Outcome {
         let fd = CodexAppIPC.connect(to: socketPath, timeout: 5)
         guard fd >= 0 else { return .refused }
         defer { close(fd) }

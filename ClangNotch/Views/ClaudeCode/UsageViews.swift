@@ -346,8 +346,8 @@ struct ClaudeUsageNotchSection: View {
                     UsageBarRow(label: "Sonnet", data: sonnet, icon: "wand.and.stars")
                 }
                 // Max-only row. The plan can't be read off the response: a Max 5x account
-                // still gets `seven_day_opus`/`seven_day_sonnet` null, so the credential
-                // blob's `subscriptionType` is the only signal there is.
+                // still gets `seven_day_opus`/`seven_day_sonnet` null, so the plan comes from
+                // Claude Code's account profile (or, without one, the credential blob).
                 if usageManager.isMaxPlan, let fable = usageManager.usageData.fable {
                     UsageBarRow(label: "Fable", data: fable, icon: "book.pages")
                 }

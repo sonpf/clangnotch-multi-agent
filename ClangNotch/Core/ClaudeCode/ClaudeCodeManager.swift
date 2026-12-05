@@ -310,6 +310,12 @@ final class ClaudeCodeManager: ObservableObject {
             }
         }
 
+        // an agy whose process ended sends no SessionEnd: its row goes with the process
+        for (conversationId, session) in remoteSessions where session.isAgy && (session.pid <= 0 || kill(pid_t(session.pid), 0) != 0 && errno == ESRCH) {
+            remoteSessions.removeValue(forKey: conversationId)
+            sessionStates.removeValue(forKey: session.id)
+            agyTurnInputs.removeValue(forKey: conversationId)
+        }
         sessions.append(contentsOf: remoteSessions.values)
 
         // Keep working/waiting sessions and five minutes of idle activity.
@@ -352,7 +358,7 @@ final class ClaudeCodeManager: ObservableObject {
         let currentSessionIds = Set(sessions.map { $0.id })
 
         var startedWatching = false
-        for session in sessions where session.remoteHost == nil {
+        for session in sessions where session.remoteHost == nil && !session.isAgy {
             if sessionWatchers[session.id] == nil {
                 startWatchingSession(session)
                 startedWatching = true
@@ -458,6 +464,20 @@ final class ClaudeCodeManager: ObservableObject {
             return
         }
 
+        if targetSession.isAgy {
+            // agy's own process tells where its terminal is (cmux, Terminal, …), as for a Claude CLI session; in cmux
+            // the tab its hooks or its question named is selected too (its current workspace asked first: tabs move)
+            var terminal = targetSession.pid > 0 ? SessionAppResolver.terminal(pid: pid_t(targetSession.pid)) : nil
+            if let surface = targetSession.agySurfaceId, FileManager.default.isExecutableFile(atPath: Self.cmuxCLI) {
+                let workspace = Self.cmuxWorkspace(of: surface) ?? targetSession.agyWorkspaceId
+                var location = terminal ?? TerminalLocation(bundleIdentifier: Self.cmuxBundle)
+                if location.bundleIdentifier == nil { location.bundleIdentifier = Self.cmuxBundle }
+                location.tab = .commands(CmuxJump.commands(cli: Self.cmuxCLI, surface: surface, workspace: workspace))
+                terminal = location
+            }
+            SessionAppLauncher.open(.terminal, in: terminal, at: nil)
+            return
+        }
         let conversation = conversationId(for: targetSession)
         let live = conversation.flatMap { liveSessionRecords()?[$0] }
         // The process holding the conversation outranks its lines: a session forked or resumed
@@ -480,6 +500,26 @@ final class ClaudeCodeManager: ObservableObject {
         if let app = NSRunningApplication(processIdentifier: pid_t(targetSession.pid)) {
             app.activate(options: [.activateIgnoringOtherApps])
         }
+    }
+
+    static let cmuxCLI = "/Applications/cmux.app/Contents/Resources/bin/cmux"
+    static let cmuxBundle = "com.cmuxterm.app"
+
+    /// The workspace a cmux tab is in now (`surface.input_state`), or nil; ~20 ms, at a click only.
+    static func cmuxWorkspace(of surface: String) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cmuxCLI)
+        process.arguments = ["rpc", "surface.input_state", "{\"surface_id\":\"\(surface)\"}"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let deadline = Date().addingTimeInterval(1)
+        while process.isRunning && Date() < deadline { usleep(10_000) }
+        if process.isRunning { process.terminate(); return nil }
+        guard let json = try? JSONSerialization.jsonObject(with: pipe.fileHandleForReading.readDataToEndOfFile()) as? [String: Any] else { return nil }
+        let result = json["result"] as? [String: Any] ?? json
+        return AgyQuestionAnswers.uuid(result["workspace_id"])
     }
 
     /// The terminal a CLI session's process runs in; nil once that process has exited.
@@ -1664,6 +1704,137 @@ final class ClaudeCodeManager: ObservableObject {
         objectWillChange.send()
     }
 
+    /// agy conversations seen through `/agy-hook`, by conversation id: the hash of the user input that opened a turn.
+    private var agyTurnInputs: [String: String] = [:]
+
+    /// One Antigravity CLI hook event (agy_notch.py; payload keys are agy's camelCase, `clangnotch_pid` is the agy
+    /// process). agy's events are translated into the Claude hook vocabulary `applyHookEvent` runs on:
+    /// PreInvocation (each model call) opens a turn once; PreToolUse / PostToolUse of `ask_question` become the
+    /// question (shown with its options; answered in agy, which has no way to take an answer from outside); Stop with
+    /// NO_TOOL_CALL is Done, any other termination ends the turn without one. agy asks no permission while its
+    /// `toolPermission` is always-proceed, and its own permission prompt sends no hook, so there is no Needs OK.
+    func handleAgyHook(json: [String: Any]) {
+        guard sessionScanTimer != nil,
+              let conversationId = json["conversationId"] as? String, !conversationId.isEmpty,
+              let event = json["hookEventName"] as? String else { return }
+        let cwd = (json["cwd"] as? String) ?? ((json["workspacePaths"] as? [String])?.first) ?? ""
+        let pid = (json["clangnotch_pid"] as? Int) ?? 0
+        debugLog("[ClaudeCode] agy \(conversationId.prefix(8)) \(event)")
+        if event == "SessionEnd" {
+            agyTurnInputs.removeValue(forKey: conversationId)
+            if let session = remoteSessions.removeValue(forKey: conversationId) {
+                sessionStates.removeValue(forKey: session.id)
+                scanForSessions()
+                updateSessionsNeedingPermission()
+            }
+            return
+        }
+        // a new row only for a real agy process (agy_notch.py finds it); an event without one changes nothing
+        guard remoteSessions[conversationId] != nil || pid > 1 else { return }
+        var session = remoteSessions[conversationId] ?? ClaudeSession(
+            pid: pid, workspaceFolders: ["\(cwd)#\(conversationId)"], ideName: ClaudeSession.agyIDEName)
+        if session.cwd == nil, !cwd.isEmpty { session.cwd = cwd }
+        if let surface = AgyQuestionAnswers.uuid(json["cmuxSurfaceId"]) { session.agySurfaceId = surface }
+        if let workspace = AgyQuestionAnswers.uuid(json["cmuxWorkspaceId"]) { session.agyWorkspaceId = workspace }
+        var hook: [String: Any] = ["cwd": cwd]
+        var mapped: String
+        switch event {
+        case "SessionStart":
+            mapped = "Resumed"
+            hook["idle"] = true
+        case "PreInvocation":
+            let busy = sessionStates[session.id]?.turnStartTime != nil
+            // agy_notch.py sends a hash of the last user input, never the text: the same hash is the same turn
+            let input = json["turnKey"] as? String ?? ""
+            if busy && agyTurnInputs[conversationId] == input {
+                // a further model call of the same turn: still working
+                if var state = sessionStates[session.id] {
+                    state.lastUpdateTime = Date()
+                    sessionStates[session.id] = state
+                }
+                return
+            }
+            agyTurnInputs[conversationId] = input
+            mapped = "UserPromptSubmit"
+        case "PreToolUse", "PostToolUse":
+            guard let call = json["toolCall"] as? [String: Any] else { return }
+            let name = call["name"] as? String ?? "tool"
+            // the notch question tool shows through /agy-question-hook; its tool call must not show a second time
+            if name.contains("ask_user_via_notch") { return }
+            let isQuestion = name == "ask_question"
+            mapped = event == "PostToolUse" && json["failed"] as? Bool == true ? "PostToolUseFailure" : event
+            hook["tool_name"] = isQuestion ? questionToolName : name
+            hook["tool_use_id"] = call["id"] as? String ?? "agy-\(name)"
+            hook["tool_input"] = isQuestion ? Self.agyQuestionInput(call["args"]) : (call["args"] ?? [:])
+        case "Stop":
+            agyTurnInputs.removeValue(forKey: conversationId)
+            let reason = json["terminationReason"] as? String ?? ""
+            mapped = reason == "NO_TOOL_CALL" || reason.isEmpty ? "Stop" : "Interrupted"
+            if let answer = json["lastAssistantMessage"] as? String, !answer.isEmpty {
+                hook["last_assistant_message"] = answer
+            }
+        default:
+            return
+        }
+        applyHookEvent(mapped, json: hook, conversationId: conversationId, session: session, entrypoint: .terminal)
+    }
+
+    /// A question from agy's notch question tool: shown in the conversation's row (made if no hook made it yet) and
+    /// answerable there. nil when the conversation's row belongs to another agy process (a mismatched pid), or
+    /// tracking is off; the tool then falls back to agy's own question.
+    func holdAgyQuestion(_ request: AgyQuestionAnswers.Request) -> String? {
+        guard sessionScanTimer != nil else { return nil }
+        if let known = remoteSessions[request.conversationId], known.pid > 0, known.pid != request.pid { return nil }
+        var session = remoteSessions[request.conversationId] ?? ClaudeSession(
+            pid: request.pid, workspaceFolders: ["#\(request.conversationId)"], ideName: ClaudeSession.agyIDEName)
+        guard session.isAgy else { return nil }
+        if let surface = request.surfaceId { session.agySurfaceId = surface }
+        if let workspace = request.workspaceId { session.agyWorkspaceId = workspace }
+        var state = sessionStates[session.id] ?? ClaudeCodeState()
+        state.entrypoint = .terminal
+        state.pendingInputRequests.removeAll { $0.id == request.requestId }
+        state.pendingInputRequests.append(ClaudeInputRequest(id: request.requestId, input: request.input))
+        if state.turnStartTime == nil { state.turnStartTime = Date() }
+        state.lastUpdateTime = Date()
+        remoteSessions[request.conversationId] = session
+        sessionStates[session.id] = state
+        if !availableSessions.contains(session) { scanForSessions() }
+        syncStateIfSelected(session.id)
+        updateSessionsNeedingPermission()
+        objectWillChange.send()
+        return session.id
+    }
+
+    /// The notch question is over (answered here, given back, or its tool gone): off the row.
+    func finishAgyQuestion(sessionId: String, requestId: String) {
+        guard var state = sessionStates[sessionId], state.pendingInputRequests.contains(where: { $0.id == requestId }) else { return }
+        state.pendingInputRequests.removeAll { $0.id == requestId }
+        sessionStates[sessionId] = state
+        syncStateIfSelected(sessionId)
+        updateSessionsNeedingPermission()
+        objectWillChange.send()
+    }
+
+    /// agy's `ask_question` arguments ({"questions": [{"question", "options": [text, …]}]}, extra keys kept when
+    /// present) in the AskUserQuestion shape the question card reads.
+    static func agyQuestionInput(_ args: Any?) -> [String: Any] {
+        let entries = (args as? [String: Any])?["questions"] as? [[String: Any]] ?? []
+        let questions: [[String: Any]] = entries.compactMap { entry in
+            guard let question = entry["question"] as? String else { return nil }
+            let options: [[String: Any]] = (entry["options"] as? [Any] ?? []).compactMap { option in
+                if let text = option as? String { return ["label": text, "description": ""] }
+                if let dict = option as? [String: Any], let label = (dict["label"] ?? dict["text"]) as? String {
+                    return ["label": label, "description": dict["description"] as? String ?? ""]
+                }
+                return nil
+            }
+            let multi = (entry["multiSelect"] ?? entry["multi_select"] ?? entry["allowMultiple"]) as? Bool ?? false
+            return ["question": question, "header": entry["header"] as? String ?? "Gemini", "options": options,
+                    "multiSelect": multi]
+        }
+        return ["questions": questions]
+    }
+
     /// Applies one Claude Code hook event forwarded from an SSH host by the hook script
     /// RemoteClaudeManager installs there. A remote session has no JSONL to tail, so its
     /// state is driven only by these events: prompt → tool start/end → stop.
@@ -1689,9 +1860,16 @@ final class ClaudeCodeManager: ObservableObject {
             ideName: "SSH \(host)",
             remoteHost: host
         )
+        applyHookEvent(event, json: json, conversationId: conversationId, session: session, entrypoint: .ssh)
+    }
+
+    /// One hook event for a session that only hooks describe (an SSH host's Claude, or a local agy): prompt →
+    /// tool start/end → stop. The session row is kept in `remoteSessions` under its conversation.
+    private func applyHookEvent(_ event: String, json: [String: Any], conversationId: String, session: ClaudeSession,
+                                entrypoint: ClaudeEntrypoint) {
         var sessionState = sessionStates[session.id] ?? ClaudeCodeState()
         sessionState.cwd = json["cwd"] as? String ?? sessionState.cwd
-        sessionState.entrypoint = .ssh
+        sessionState.entrypoint = entrypoint
 
         let now = Date()
         // Any event after a prompt means the user answered it (a denied permission never
@@ -1964,7 +2142,7 @@ final class ClaudeCodeManager: ObservableObject {
     /// Returns `.distantPast` when there's no JSONL (e.g. an IDE lock with no Claude
     /// history) so real sessions win the limited slots over an empty editor window.
     private func lastActivityDate(for session: ClaudeSession) -> Date {
-        if session.remoteHost != nil { return sessionStates[session.id]?.lastUpdateTime ?? .distantPast }
+        if session.remoteHost != nil || session.isAgy { return sessionStates[session.id]?.lastUpdateTime ?? .distantPast }
         guard let key = session.projectKey else { return .distantPast }
         let dir = projectsDir.appendingPathComponent(key)
         guard let file = session.terminalSessionId.map({ dir.appendingPathComponent("\($0).jsonl") })

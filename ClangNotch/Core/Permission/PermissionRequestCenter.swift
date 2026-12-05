@@ -3,7 +3,7 @@ import Combine
 
 /// A tool approval waiting on the 권한 드롭다운.
 struct PermissionRequestItem: Identifiable, Equatable {
-    enum Agent { case claude, codex }
+    enum Agent { case claude, codex, gemini }
 
     let id = UUID()
     let agent: Agent
@@ -45,11 +45,16 @@ final class PermissionRequestCenter: ObservableObject {
     /// Claude sessions whose AskUserQuestion the 질문 드롭다운 can answer right now.
     @Published private(set) var answerableQuestionSessions: Set<String> = []
     private struct HeldQuestion {
+        let token = UUID()
+        var requestId: String? = nil
+        var hookEvent = "PermissionRequest"
         let input: [String: Any]
         let reply: HookReply
         let timeout: Task<Void, Never>
         /// Set once the question shows in the session; its disappearing then means answered.
         var seenPending = false
+        /// An agy notch question (`receiveAgyQuestion`): answered in agy's own shape, given back as empty answers.
+        var agy: AgyQuestionAnswers.Request? = nil
     }
     private var heldQuestions: [String: HeldQuestion] = [:]
 
@@ -65,7 +70,37 @@ final class PermissionRequestCenter: ObservableObject {
 
     private init() {}
 
-    func receive(_ body: Data, reply: HookReply) {
+    func receiveQuestion(_ body: Data, reply: HookReply) {
+        guard AppSettings.shared.showSourceClaudeCode,
+              let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              json["hook_event_name"] as? String == "PreToolUse",
+              json["tool_name"] as? String == Self.questionTool,
+              let id = json["tool_use_id"] as? String,
+              !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            reply.send(nil)
+            return
+        }
+        receive(body, reply: reply, questionEvent: "PreToolUse")
+    }
+
+    /// agy's notch question tool (2026-11-21). Shown only while the notch can be seen, for a live agy process whose
+    /// conversation row is its own; anything else gets empty answers at once, so agy asks with its own question.
+    func receiveAgyQuestion(_ body: Data, reply: HookReply) {
+        guard AppSettings.shared.showSourceClaudeCode, UICoordinator.shared.isVisible,
+              let request = AgyQuestionAnswers.parse(body) else {
+            reply.send(AgyQuestionAnswers.parse(body).map(AgyQuestionAnswers.empty) ?? Data(#"{"answers":[]}"#.utf8))
+            return
+        }
+        guard kill(pid_t(request.pid), 0) == 0 || errno == EPERM,
+              let sessionId = ClaudeCodeManager.shared.holdAgyQuestion(request) else {
+            reply.send(AgyQuestionAnswers.empty(request))
+            return
+        }
+        holdQuestion(sessionId: sessionId, input: request.input, reply: reply, requestId: request.requestId, hookEvent: "agy")
+        heldQuestions[sessionId]?.agy = request
+    }
+
+    func receive(_ body: Data, reply: HookReply, questionEvent: String = "PermissionRequest") {
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let toolName = json["tool_name"] as? String,
               !Self.passThroughTools.contains(toolName),
@@ -78,6 +113,13 @@ final class PermissionRequestCenter: ObservableObject {
         let transcript = json["transcript_path"] as? String ?? ""
         let agent: PermissionRequestItem.Agent = transcript.contains("/.codex/") ? .codex : .claude
         if toolName == Self.questionTool {
+            // Unidentified legacy PermissionRequest questions fall back to Claude's picker.
+            guard let requestId = json["tool_use_id"] as? String,
+                  !requestId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  ClaudeQuestionAnswers.supports(ClaudeInputRequest(id: requestId, input: json["tool_input"]).questions) else {
+                reply.send(nil)
+                return
+            }
             // A question on an SSH host, held by the hook script there (`RemoteClaudeManager`).
             // Its session is made by the PreToolUse event, which is posted in the background
             // and can land a moment later.
@@ -86,7 +128,7 @@ final class PermissionRequestCenter: ObservableObject {
                 Task { [weak self] in
                     for _ in 0..<8 {
                         if let sessionId = ClaudeCodeManager.shared.remoteSessionId(conversation: conversation) {
-                            self?.holdQuestion(sessionId: sessionId, input: input, reply: reply)
+                            self?.holdQuestion(sessionId: sessionId, input: input, reply: reply, requestId: requestId, hookEvent: questionEvent)
                             return
                         }
                         try? await Task.sleep(for: .milliseconds(250))
@@ -97,7 +139,7 @@ final class PermissionRequestCenter: ObservableObject {
             }
             // Claude asks its questions through here too; the answer goes back as the input.
             if agent == .claude, let sessionId = ClaudeCodeManager.shared.sessionId(forTranscript: transcript) {
-                holdQuestion(sessionId: sessionId, input: json["tool_input"] as? [String: Any] ?? [:], reply: reply)
+                holdQuestion(sessionId: sessionId, input: json["tool_input"] as? [String: Any] ?? [:], reply: reply, requestId: requestId, hookEvent: questionEvent)
             } else {
                 reply.send(nil)
             }
@@ -108,7 +150,7 @@ final class PermissionRequestCenter: ObservableObject {
             return
         }
         let sessionId: String? = switch agent {
-        case .claude: ClaudeCodeManager.shared.sessionId(forTranscript: transcript)
+        case .claude, .gemini: ClaudeCodeManager.shared.sessionId(forTranscript: transcript)
         case .codex: CodexManager.shared.availableSessions.first { $0.jsonlFile.path == transcript }?.id
         }
         let cwd = json["cwd"] as? String ?? ""
@@ -152,7 +194,7 @@ final class PermissionRequestCenter: ObservableObject {
 
     // MARK: Questions
 
-    private func holdQuestion(sessionId: String, input: [String: Any], reply: HookReply) {
+    private func holdQuestion(sessionId: String, input: [String: Any], reply: HookReply, requestId: String?, hookEvent: String) {
         releaseQuestion(sessionId)
         let timeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.questionWaitLimit))
@@ -160,7 +202,7 @@ final class PermissionRequestCenter: ObservableObject {
             self?.releaseQuestion(sessionId)
         }
         let pending = ClaudeCodeManager.shared.sessionStates[sessionId]?.pendingInputRequests.isEmpty == false
-        heldQuestions[sessionId] = HeldQuestion(input: input, reply: reply, timeout: timeout, seenPending: pending)
+        heldQuestions[sessionId] = HeldQuestion(requestId: requestId, hookEvent: hookEvent, input: input, reply: reply, timeout: timeout, seenPending: pending)
         answerableQuestionSessions.insert(sessionId)
         reply.setOnClose { [weak self] in
             Task { @MainActor in self?.dropQuestion(sessionId, ifReply: reply) }
@@ -168,30 +210,49 @@ final class PermissionRequestCenter: ObservableObject {
         watchTranscripts()
     }
 
-    /// `answers` maps each question's text to its option label, or to a list of labels
-    /// for a multi-select question — Claude Code takes them as the tool's own input.
-    func answerQuestion(sessionId: String, answers: [String: Any]) {
+    /// Capture a particular held request so a stale view cannot answer its replacement.
+    func questionToken(sessionId: String, requestId: String, questions: [AgentInputQuestion]) -> UUID? {
+        if DemoMode.isActive { return UUID() }
+        guard let held = heldQuestions[sessionId],
+              let heldRequestId = held.requestId,
+              !heldRequestId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              heldRequestId == requestId,
+              ClaudeInputRequest(id: "", input: held.input).questions == questions,
+              ClaudeQuestionAnswers.supports(questions) else { return nil }
+        return held.token
+    }
+
+    func answerQuestion(sessionId: String, token: UUID, answers: [String: Any]) {
         if DemoMode.isActive {
             answerableQuestionSessions.remove(sessionId)
             DemoDriver.shared.answer(sessionId: sessionId)
             return
         }
-        guard let held = heldQuestions[sessionId] else { return }
-        var input = held.input
-        input["answers"] = answers
-        let body: [String: Any] = ["hookSpecificOutput": [
-            "hookEventName": "PermissionRequest",
-            "decision": ["behavior": "allow", "updatedInput": input],
-        ]]
-        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
-        held.reply.send(data)
+        // an agy question is answered only through answerAgyQuestion: text answers lose whether "A, B" was typed
+        if let held = heldQuestions[sessionId], held.agy != nil { return }
+        guard let held = heldQuestions[sessionId], held.token == token,
+              let data = ClaudeQuestionAnswers.payload(input: held.input,
+                  questions: ClaudeInputRequest(id: "", input: held.input).questions, answers: answers, hookEvent: held.hookEvent) else { return }
+        // Consume before sending: a second click or reentrant callback cannot send twice.
         dropQuestion(sessionId, ifReply: held.reply)
+        held.reply.send(data)
+    }
+
+    /// Whether the session's held question is an agy notch question (its card answers through `answerAgyQuestion`).
+    func holdsAgyQuestion(sessionId: String) -> Bool { heldQuestions[sessionId]?.agy != nil }
+
+    /// An agy notch question's answer as the card made it: picked options and typed text stay apart.
+    func answerAgyQuestion(sessionId: String, token: UUID, answers: [Int: AgentAnswer]) {
+        guard let held = heldQuestions[sessionId], held.token == token, let agy = held.agy,
+              let data = AgyQuestionAnswers.payload(agy, answers: answers) else { return }
+        dropQuestion(sessionId, ifReply: held.reply)
+        held.reply.send(data)
     }
 
     /// Hands the question back to Claude's own picker without an answer.
     private func releaseQuestion(_ sessionId: String) {
         guard let held = heldQuestions[sessionId] else { return }
-        held.reply.send(nil)
+        held.reply.send(held.agy.map(AgyQuestionAnswers.empty))
         dropQuestion(sessionId, ifReply: held.reply)
     }
 
@@ -199,6 +260,7 @@ final class PermissionRequestCenter: ObservableObject {
         guard let held = heldQuestions[sessionId], held.reply === reply else { return }
         held.timeout.cancel()
         heldQuestions.removeValue(forKey: sessionId)
+        if let agy = held.agy { ClaudeCodeManager.shared.finishAgyQuestion(sessionId: sessionId, requestId: agy.requestId) }
         answerableQuestionSessions.remove(sessionId)
         stopWatchingIfIdle()
     }

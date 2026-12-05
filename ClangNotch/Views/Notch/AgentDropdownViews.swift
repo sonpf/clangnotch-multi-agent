@@ -6,10 +6,13 @@ private struct AgentIcon: View {
 
     var body: some View {
         Group {
-            if agent == .claude {
+            switch agent {
+            case .claude:
                 Image("ClaudeIcon").resizable()
-            } else {
+            case .codex:
                 Image("ChatGPTIcon").resizable().foregroundColor(NotchPalette.ink)
+            case .gemini:
+                GeminiSparkleIcon()
             }
         }
         .frame(width: 13, height: 13)

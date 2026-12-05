@@ -113,6 +113,33 @@ struct CodexRateLimitWindow: Equatable {
 struct CodexRateLimits: Equatable {
     var primary: CodexRateLimitWindow?
     var secondary: CodexRateLimitWindow?
+
+    /// The badge text for Codex's `plan_type`. Codex's own plan list (0.169 `PlanType`: free, go,
+    /// plus, pro, prolite, promax, team, business, enterprise, edu…) as words; "prolite" was shown
+    /// as "Prolite" (2026-11-17). Anything else keeps its own words, never a guessed plan.
+    /// The plan to show after a report of `incoming` made at `time`: only a non-empty plan at least
+    /// as new as the one shown replaces it. Session files are read in no particular order.
+    /// Spaces, tabs and line breaks alone are no plan: the shown one and its time stay.
+    static func newerPlan(shown: String?, shownAt: Date, incoming: String?, at time: Date) -> (plan: String?, at: Date) {
+        guard let plan = incoming?.trimmingCharacters(in: .whitespacesAndNewlines), !plan.isEmpty,
+              time >= shownAt else { return (shown, shownAt) }
+        return (plan, time)
+    }
+
+    static func planLabel(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespaces).lowercased(), !raw.isEmpty else { return nil }
+        switch raw {
+        case "prolite": return "Pro Lite"
+        case "promax": return "Pro Max"
+        case "edu_plus": return "Edu Plus"
+        case "edu_pro": return "Edu Pro"
+        case "sci_plus": return "Sci Plus"
+        default:
+            return raw.split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == " " })
+                .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
+        }
+    }
     var planType: String?
     /// Whether the account is out of ordinary quota right now. The window
     /// percentages alone don't say this: the 5h window can read well under

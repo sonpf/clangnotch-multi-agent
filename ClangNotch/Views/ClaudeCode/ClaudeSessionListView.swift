@@ -300,7 +300,7 @@ private struct UnifiedWorkspaceSessionRow: View {
         Button {
             if let session = group.claude.first {
                 manager.selectSession(session)
-                onSelect(SessionDetailTarget(agent: .claude, sessionId: session.id))
+                onSelect(SessionDetailTarget(agent: session.isAgy ? .gemini : .claude, sessionId: session.id))
             } else if let session = group.codex.first {
                 codexManager.selectSession(session)
                 onSelect(SessionDetailTarget(agent: .codex, sessionId: session.id))
@@ -308,8 +308,12 @@ private struct UnifiedWorkspaceSessionRow: View {
         } label: {
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
-                    if !group.claude.isEmpty {
-                        sourceIcon("ClaudeIcon", glow: .orange, active: claudeActive)
+                    let hasRealClaude = group.claude.contains { !$0.isAgy }
+                    let hasAgy = group.claude.contains(where: \.isAgy)
+                    let realClaudeActive = group.claude.contains { !$0.isAgy && manager.sessionStates[$0.id]?.isActive == true }
+                    let agyActive = group.claude.contains { $0.isAgy && manager.sessionStates[$0.id]?.isActive == true }
+                    if hasRealClaude {
+                        sourceIcon("ClaudeIcon", glow: .orange, active: realClaudeActive)
                             .overlay {
                                 if let claudeHat {
                                     ClaudeIconHatView(hat: claudeHat)
@@ -325,6 +329,12 @@ private struct UnifiedWorkspaceSessionRow: View {
                                 if !Task.isCancelled { hatClock &+= 1 }
                             }
                     }
+                    if hasAgy {
+                        GeminiSparkleIcon()
+                            .frame(width: 12, height: 12)
+                            .opacity(agyActive ? 1 : 0.55)
+                            .shadow(color: agyActive ? Color(red: 0.06, green: 0.84, blue: 0.63).opacity(0.8) : .clear, radius: 4)
+                    }
                     if !group.codex.isEmpty { sourceIcon("ChatGPTIcon", glow: .blue, active: codexActive) }
                 }
                 .frame(width: 26, alignment: .leading)
@@ -335,8 +345,15 @@ private struct UnifiedWorkspaceSessionRow: View {
                             .font(.system(size: sessionTitle == nil ? 13 : 12, weight: .semibold))
                             .foregroundColor(.primary)
                             .lineLimit(1)
-                        if !group.claude.isEmpty {
-                            SourceBadge(label: "Claude", color: .orange, active: claudeActive)
+                        let hasRealClaude = group.claude.contains { !$0.isAgy }
+                        let hasAgy = group.claude.contains(where: \.isAgy)
+                        let realClaudeActive = group.claude.contains { !$0.isAgy && manager.sessionStates[$0.id]?.isActive == true }
+                        let agyActive = group.claude.contains { $0.isAgy && manager.sessionStates[$0.id]?.isActive == true }
+                        if hasRealClaude {
+                            SourceBadge(label: "Claude", color: .orange, active: realClaudeActive)
+                        }
+                        if hasAgy {
+                            SourceBadge(label: "agy", color: Color(red: 0.06, green: 0.84, blue: 0.63), active: agyActive)
                         }
                         if !group.codex.isEmpty {
                             SourceBadge(label: "Codex", color: .blue, active: codexActive)
@@ -453,6 +470,7 @@ private struct UnifiedWorkspaceSessionRow: View {
 
     private var destinationLabel: String {
         if let host = group.claude.first?.remoteHost ?? group.codex.first?.remoteHost { return "SSH · \(host)" }
+        if group.claude.first?.isAgy == true { return "Gemini · " + (destination?.label ?? "Terminal") }
         return destination?.label ?? group.claude.first?.ideName ?? "app"
     }
 

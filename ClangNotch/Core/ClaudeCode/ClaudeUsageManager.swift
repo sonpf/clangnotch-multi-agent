@@ -43,14 +43,7 @@ final class ClaudeUsageManager: ObservableObject {
 
     /// The plan badge beside the 사용량 카드's title: "Max 5x", "Max 20x", "Pro"…
     var planLabel: String? {
-        guard let plan = subscriptionPlan?.lowercased(), !plan.isEmpty else { return nil }
-        let tier = rateLimitTier?.lowercased() ?? ""
-        if plan.hasPrefix("max") {
-            if plan.contains("20x") || tier.contains("20x") { return "Max 20x" }
-            if plan.contains("5x") || tier.contains("5x") { return "Max 5x" }
-            return "Max"
-        }
-        return plan.prefix(1).uppercased() + plan.dropFirst()
+        ClaudeAccountPlan.label(plan: subscriptionPlan, tier: rateLimitTier)
     }
 
     /// Current monitoring mode (for smart refresh)
@@ -135,6 +128,8 @@ final class ClaudeUsageManager: ObservableObject {
         // The plan badge's 5x / 20x lives only in the blob, which polls on the cached token
         // never read: read it once when no tier has been seen yet.
         if rateLimitTier == nil { Task { await refreshSubscriptionPlan() } }
+        // Claude Code's own account profile follows a plan change; the blob does not.
+        Task { await refreshPlanFromProfile() }
         scheduleNextRefresh()
     }
 
@@ -178,6 +173,9 @@ final class ClaudeUsageManager: ObservableObject {
     /// Keychain prompt; background polls stay silent.
     func fetchUsage(interactive: Bool, retryingAfter401: Bool = false) async {
         isLoading = true
+        // Every poll: a local file Claude Code keeps current, so a plan change shows up
+        // without waiting for the token to be read again (2026-11-17).
+        await refreshPlanFromProfile()
         let token: String
         switch await currentToken() {
         case .token(let value):
@@ -362,7 +360,43 @@ final class ClaudeUsageManager: ObservableObject {
         updateSubscriptionPlan(creds?.subscriptionType, tier: creds?.rateLimitTier)
     }
 
+    /// The account profile's plan wins over the blob's; its tier goes with it, so an old "max_5x"
+    /// tier never sticks to a newer plan. A missing or unreadable profile changes nothing, and an
+    /// older profile (same account, earlier `profileFetchedAt`) or a read that started before the
+    /// last one shown never replaces it (2026-11-17 review).
+    private func refreshPlanFromProfile() async {
+        profileReads += 1
+        let read = profileReads
+        guard let profile = await Task.detached(priority: .utility, operation: { ClaudeAccountPlan.read() }).value,
+              read > profileReadShown, ClaudeAccountPlan.accepts(profile, after: profileSeen) else { return }
+        profileReadShown = read
+        profileSeen = ClaudeAccountPlan.Seen(account: profile.account, fetchedAt: profile.fetchedAt)
+        if let data = try? JSONEncoder().encode(profileSeen) { UserDefaults.standard.set(data, forKey: profileSeenKey) }
+        setPlan(profile.plan, tier: profile.tier)
+    }
+
+    /// The profile last shown. While there is one, the login-time blob can't put an older plan
+    /// back: the blob carries no account or time to say it is newer.
+    private var profileSeen: ClaudeAccountPlan.Seen? = UserDefaults.standard.data(forKey: "claudeUsagePlanProfileSeen")
+        .flatMap { try? JSONDecoder().decode(ClaudeAccountPlan.Seen.self, from: $0) }
+    private let profileSeenKey = "claudeUsagePlanProfileSeen"
+    private var profileReads = 0
+    private var profileReadShown = 0
+
+    private func setPlan(_ plan: String, tier: String?) {
+        if tier != rateLimitTier {
+            rateLimitTier = tier
+            if let tier { UserDefaults.standard.set(tier, forKey: rateLimitTierKey) }
+            else { UserDefaults.standard.removeObject(forKey: rateLimitTierKey) }
+        }
+        if plan != subscriptionPlan {
+            subscriptionPlan = plan
+            UserDefaults.standard.set(plan, forKey: subscriptionPlanKey)
+        }
+    }
+
     private func updateSubscriptionPlan(_ plan: String?, tier: String?) {
+        guard profileSeen == nil else { return }
         if let tier, !tier.isEmpty, tier != rateLimitTier {
             rateLimitTier = tier
             UserDefaults.standard.set(tier, forKey: rateLimitTierKey)

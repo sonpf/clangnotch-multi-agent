@@ -35,6 +35,13 @@ final class HookReceiver {
         switch request.route {
         case .claudeHook:
             handleClaudeHook(request.body)
+        case .questionHook:
+            // One identified PreToolUse event both displays and holds this exact question.
+            // PermissionRequest deliberately has no tool_use_id in Claude's hook contract.
+            if let reply = request.reply {
+                handleClaudeHook(request.body)
+                PermissionRequestCenter.shared.receiveQuestion(request.body, reply: reply)
+            }
         case .permissionHook:
             if let reply = request.reply {
                 PermissionRequestCenter.shared.receive(request.body, reply: reply)
@@ -42,6 +49,17 @@ final class HookReceiver {
         case .nextStepHook:
             if let reply = request.reply {
                 PermissionRequestCenter.shared.receiveNextStep(request.body, reply: reply)
+            }
+        case .agyHook:
+            // Antigravity CLI (agy, Gemini) hooks, posted by ~/.local/share/codex-sync/agy_notch.py (2026-11-21).
+            // Never held: agy has no way to take an answer from outside, so the notch shows and jumps only.
+            if let json = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                ClaudeCodeManager.shared.handleAgyHook(json: json)
+            }
+        case .agyQuestionHook:
+            // agy's notch question tool (agy_notch_mcp.py): held until the user answers here, gives up, or time runs out.
+            if let reply = request.reply {
+                PermissionRequestCenter.shared.receiveAgyQuestion(request.body, reply: reply)
             }
         case .other:
             break

@@ -172,5 +172,478 @@ struct NotchLayoutChecks {
         check(!claudeQuestion.showQuestionNotice && claudeQuestion.notchVM.notchState == .closed)
         check(claudeQuestion.claudeInputRequest == claudeInput, "Manual collapse must keep the question pending")
         print("PASS: question layout, Claude waiting past 12s, source replacement and manual collapse")
+        try await questionRevivalScenarios()
     }
+}
+
+// 2026-11-27 (형: "그 알림이 사라지면 선택지 고르는거가 다시 부활하도록"): the view's own hand-over functions.
+@MainActor
+func questionRevivalScenarios() async throws {
+    func claudeQ(_ id: String) -> ClaudeInputRequest {
+        ClaudeInputRequest(id: id, input: ["questions": [["header": "질문", "question": "골라 주세요 \(id)",
+                                                           "options": [["label": "A", "description": ""],
+                                                                       ["label": "B", "description": ""]]]]])
+    }
+    func box(_ id: String) -> ClaudeInputRequest {
+        ClaudeInputRequest.wrapUp(id: id, input: ["ask": "다음 단계?", "actions": [["label": "계속", "message": "go"]]])!
+    }
+    func codexQ(_ id: String) -> CodexInputRequest {
+        CodexInputRequest(id: id, questions: [AgentInputQuestion(header: "Q", question: "골라 \(id)",
+                                                                 options: [AgentInputOption(label: "A", description: "")])])
+    }
+    func turn(_ session: String) -> CompletedTurn { CompletedTurn(sessionId: session, answer: "끝났어요", elapsed: 3) }
+    func setClaude(_ f: QuestionReviveFixture, _ list: [ClaudeInputRequest]) {
+        let old = f.claudeCodeManager.pendingInputRequests
+        f.claudeCodeManager.pendingInputRequests = list
+        f.handleClaudeRequests(old: old, requests: list)
+    }
+    func setCodex(_ f: QuestionReviveFixture, _ list: [CodexInputRequest]) {
+        let old = f.codexManager.pendingInputRequests
+        f.codexManager.pendingInputRequests = list
+        f.handleCodexRequests(old: old, requests: list)
+    }
+    func showsClaude(_ f: QuestionReviveFixture, _ request: ClaudeInputRequest) -> Bool {
+        f.showQuestionNotice && f.notchVM.notchState == .peeking && f.claudeInputRequest == request && f.codexInputRequest == nil
+    }
+    func showsCodex(_ f: QuestionReviveFixture, _ request: CodexInputRequest) -> Bool {
+        f.showQuestionNotice && f.notchVM.notchState == .peeking && f.codexInputRequest == request && f.claudeInputRequest == nil
+    }
+    func fold() async throws { try await Task.sleep(for: .milliseconds(650)) }
+
+    // 1. A finish while the question is up waits behind it; the question stays.
+    var f = QuestionReviveFixture(notchVM: NotchViewModel())
+    let q = claudeQ("q")
+    setClaude(f, [q])
+    check(showsClaude(f, q), "the question drops in")
+    f.handleCompletedTurn(turn("other"), .claude)
+    check(showsClaude(f, q) && f.doneNotice == nil && f.pendingDoneNotice != nil, "a finish waits behind the question")
+    f.handleHover(false)
+    check(showsClaude(f, q), "the pointer leaving keeps the question")
+
+    // 2. The question was off the dropdown (the panel closed over it, a race): a 완료 드롭다운 comes and goes, the
+    //    question comes back with its own request, answerable, for Claude, agy and Codex alike.
+    for agy in [false, true] {
+        f = QuestionReviveFixture(notchVM: NotchViewModel())
+        f.claudeQuestionIsAgy = agy
+        f.claudeCodeManager.pendingInputRequests = [q]
+        f.claudeInputRequest = q
+        f.handleCompletedTurn(turn("other"), .claude)
+        check(f.doneNotice != nil && !f.showQuestionNotice && f.notchVM.notchState == .peeking, "the 완료 드롭다운 shows")
+        f.dismissDoneNotice()   // its timer running out
+        check(showsClaude(f, q) && f.doneNotice == nil, "the question comes back after the 완료 드롭다운 (agy: \(agy))")
+        check(!f.questionDismissOpen && f.claudeQuestionAnswer == nil, "with the question's own buttons")
+    }
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    let c = codexQ("c")
+    f.codexManager.pendingInputRequests = [c]
+    f.codexInputRequest = c
+    f.handleCompletedTurn(turn("other"), .codex)
+    f.handleHover(true)      // reading it holds it
+    f.handleHover(false)     // leaving folds it 1.5 s later
+    try await Task.sleep(for: .milliseconds(1800))
+    check(showsCodex(f, c) && f.doneNotice == nil, "Codex: the question comes back once the 완료 드롭다운 folds after hover")
+
+    // 3. A next-step box from another session's finish never buries the question; nor a Codex question.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [q])
+    setClaude(f, [box("b"), q])
+    check(showsClaude(f, q), "the question stays over another session's next-step box")
+    setClaude(f, [box("b")])     // answered: the box shows next, as before
+    check(f.claudeInputRequest?.id == "b" && f.showQuestionNotice, "the box follows once the question is answered")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [c])
+    setClaude(f, [box("b")])
+    check(showsCodex(f, c), "a next-step box waits behind a Codex question")
+    setCodex(f, [])
+    check(f.claudeInputRequest?.id == "b" && f.showQuestionNotice, "...and shows once it is answered")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [box("b")])
+    setClaude(f, [box("b"), q])
+    check(showsClaude(f, q), "a real question takes the dropdown from a box")
+
+    // 4. A 완료 드롭다운 already down when the question comes: its timer running out keeps the question.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.handleCompletedTurn(turn("other"), .claude)
+    setClaude(f, [q])
+    check(showsClaude(f, q), "the question takes the dropdown")
+    f.handleHover(false)
+    check(showsClaude(f, q), "the pointer leaving keeps it")
+    f.dismissDoneNotice()
+    check(showsClaude(f, q) && f.doneNotice == nil, "the 완료 드롭다운's end keeps the question")
+
+    // 5. The question comes while the 완료 드롭다운 is folding.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.handleCompletedTurn(turn("other"), .claude)
+    f.dismissDoneNotice()
+    check(f.notchVM.notchState == .closed, "folding")
+    setClaude(f, [q])
+    try await fold()
+    check(showsClaude(f, q) && f.doneNotice == nil, "a question that came during the fold stays")
+
+    // 6. The panel opened over the question and closed again: the question drops back in.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [q])
+    f.notchVM.open()
+    f.notchVM.close()
+    f.reviveAfterClose()
+    check(showsClaude(f, q), "the question comes back after the panel")
+    f.showPermissionNotice = true
+    f.notchVM.close()
+    f.reviveAfterClose()
+    check(f.notchVM.notchState == .closed, "a permission request keeps its priority")
+
+    // 7. Put away by the user, answered or cancelled: no revival.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [q])
+    f.putAwayQuestion()          // 닫기
+    try await fold()
+    f.reviveAfterClose()
+    check(!f.showQuestionNotice && f.notchVM.notchState == .closed && f.claudeInputRequest == q,
+          "a put-away question stays in NEEDS YOU, off the dropdown")
+    f.handleCompletedTurn(turn("other"), .claude)
+    f.dismissDoneNotice()
+    try await fold()
+    f.reviveAfterClose()
+    check(!f.showQuestionNotice && f.notchVM.notchState == .closed, "...also after a 완료 드롭다운")
+    let q2 = claudeQ("q2")
+    setClaude(f, [q, q2])
+    check(showsClaude(f, q2), "a new question still drops in")
+    setClaude(f, [q2])
+    check(f.putAwayQuestionIDs.isEmpty, "answered ids are forgotten")
+    setClaude(f, [])
+    try await fold()
+    f.reviveAfterClose()
+    check(!f.showQuestionNotice && f.notchVM.notchState == .closed, "an answered question never comes back")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [c])
+    setCodex(f, [])
+    f.handleCompletedTurn(turn("other"), .claude)
+    f.dismissDoneNotice()
+    try await fold()
+    f.reviveAfterClose()
+    check(!f.showQuestionNotice && f.notchVM.notchState == .closed, "a cancelled Codex question never comes back")
+    print("PASS: question revival after 완료 드롭다운, next-step box, hover, fold race and panel; put away, answered and cancelled stay away")
+
+    // 2026-11-27 review 1. A question that comes 0.04 s into the 권한 드롭다운's fold: the closed notch's 0.40 s
+    //    check still sees the permission flag; the fold's own clean-up at 0.45 s brings the question in.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.permissionCenter.queue = [.init(id: "p1", sessionId: "s")]
+    f.handlePermissionQueue(f.permissionCenter.queue)
+    check(f.showPermissionNotice && f.notchVM.notchState == .peeking, "the 권한 드롭다운 shows")
+    f.permissionCenter.queue = []
+    f.handlePermissionQueue([])
+    check(f.notchVM.notchState == .closed, "it folds")
+    try await Task.sleep(for: .milliseconds(40))
+    setClaude(f, [q])
+    check(f.notchVM.notchState == .closed, "held back while the permission flag is still up")
+    try await Task.sleep(for: .milliseconds(360))
+    f.reviveAfterClose()           // the closed notch's 0.40 s check
+    check(f.notchVM.notchState == .closed, "...still held at 0.40 s")
+    try await Task.sleep(for: .milliseconds(200))
+    check(showsClaude(f, q) && !f.showPermissionNotice, "the question is on the dropdown at 0.60 s")
+
+    //    The 완료 드롭다운's fold: an unanswered question held back meanwhile comes in at its clean-up.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.handleCompletedTurn(turn("other"), .claude)
+    f.dismissDoneNotice()
+    f.codexManager.pendingInputRequests = [c]   // waiting, not on the dropdown
+    f.codexInputRequest = c
+    try await fold()
+    check(showsCodex(f, c) && f.doneNotice == nil, "the 완료 드롭다운's clean-up brings the question in")
+
+    // 2. The pointer leaves the 속도 드롭다운; 0.025 s later a Codex question drops in: the delayed close keeps it.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.showSpeedNotice = true
+    f.notchVM.peek(duration: 90)
+    f.handleHover(false)
+    try await Task.sleep(for: .milliseconds(25))
+    setCodex(f, [c])
+    try await Task.sleep(for: .milliseconds(300))
+    check(showsCodex(f, c), "the hover's delayed close leaves a question that came meanwhile")
+    f.dismissSpeedNotice()
+    check(showsCodex(f, c), "the speed notice ending keeps it")
+    //    A question held behind a speed notice that ended on a closed notch comes back.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.codexManager.pendingInputRequests = [c]
+    f.codexInputRequest = c
+    f.showSpeedNotice = true
+    f.dismissSpeedNotice()
+    check(showsCodex(f, c), "the speed notice ending on a closed notch brings the question back")
+    //    The same for the tether notice.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.claudeCodeManager.pendingInputRequests = [q]
+    f.claudeInputRequest = q
+    f.tetherPlaceName = "집"
+    f.dismissTetherNotice()
+    check(showsClaude(f, q), "the tether notice ending on a closed notch brings the question back")
+
+    // 3. A Claude question already waiting, a Codex question on screen: another session's box doesn't swap them.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [q])
+    setCodex(f, [c])
+    check(showsCodex(f, c), "the Codex question that came last is on the dropdown")
+    setClaude(f, [box("b"), q])
+    check(showsCodex(f, c), "another session's next-step box leaves the Codex question in place")
+    setCodex(f, [])
+    check(showsClaude(f, q), "answered: the Claude question takes over")
+    setCodex(f, [c])
+    setClaude(f, [box("b"), q, q2])
+    check(showsClaude(f, q2), "a Claude question that just arrived still takes the dropdown")
+    print("PASS: question revival review 1: fold clean-ups at 0.45 s, hover's delayed close, speed/tether ends, Codex kept over a re-ordered Claude list")
+
+    // 2026-11-27 second review 1. A Codex question whose answer the notch delivered stays down after the panel;
+    //    refused, not submitted or unconfirmed sends still come back.
+    let sends: [(CodexQuestionRoute.Sent, Bool)] = [(.delivered, false), (.refused("탭이 바뀜"), true),
+                                                     (.notSubmitted, true), (.unconfirmed, true)]
+    for (sent, revives) in sends {
+        f = QuestionReviveFixture(notchVM: NotchViewModel())
+        setCodex(f, [c])
+        f.codexManager.sentInputRequests[c.id] = sent
+        check(showsCodex(f, c), "the sent card stays on screen (\(sent))")
+        f.notchVM.open()
+        f.notchVM.close()
+        f.reviveAfterClose()
+        check(showsCodex(f, c) == revives, "after the panel: \(sent) \(revives ? "comes back" : "stays down")")
+    }
+    //    A delivered card on screen isn't pushed off by an older waiting Codex question either.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    let c0 = codexQ("c0")
+    setCodex(f, [c])
+    f.codexManager.sentInputRequests[c.id] = .delivered
+    setCodex(f, [c0, c])
+    check(showsCodex(f, c0), "a Codex question that just arrived still shows")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [c0, c, codexQ("other-session")])
+    f.triggerCodexInputNotice(c)                       // the user picked c's card (e.g. from NEEDS YOU)
+    f.codexManager.sentInputRequests[c.id] = .delivered
+    setCodex(f, [c0, c])                               // another session's question goes away
+    check(showsCodex(f, c), "the 보냈어요 card stays until its transcript takes it off")
+    setCodex(f, [c0])                                  // the transcript has the answer
+    check(showsCodex(f, c0), "then the next waiting question follows")
+
+    // 2. A real Claude question on screen, an older Codex question waiting, another Codex session's question going
+    //    away: the Claude question stays; once it is answered the Codex question takes over.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    let dying = codexQ("dying")
+    setCodex(f, [c, dying])
+    setClaude(f, [q])
+    check(showsClaude(f, q), "the Claude question that came last is on the dropdown")
+    setCodex(f, [c])
+    check(showsClaude(f, q), "another Codex session's question going away leaves the Claude question")
+    setCodex(f, [c, codexQ("fresh")])
+    check(f.codexInputRequest?.id == "fresh", "a Codex question that just arrived still takes the dropdown")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [c, dying])
+    setClaude(f, [q])
+    setCodex(f, [c])
+    setClaude(f, [])
+    check(showsCodex(f, c), "answered: the Codex question takes over")
+
+    // 3. A permission request came while the panel was open (queued, not shown); 0.045 s after the panel closes a
+    //    Codex question comes: at 0.58 s the 권한 드롭다운 is on screen; once decided, the question follows.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.notchVM.open()
+    f.permissionCenter.queue = [.init(id: "p1", sessionId: "s")]
+    f.handlePermissionQueue(f.permissionCenter.queue)     // skipped while open
+    check(!f.showPermissionNotice, "queued while the panel is open")
+    f.notchVM.close()
+    try await Task.sleep(for: .milliseconds(45))
+    setCodex(f, [c])
+    check(f.notchVM.notchState == .closed && f.showQuestionNotice, "the question waits behind the queued request")
+    f.handleCompletedTurn(turn("other"), .claude)
+    check(f.doneNotice == nil && f.pendingDoneNotice != nil, "so does a finish")
+    f.tetherPlaceName = nil
+    try await Task.sleep(for: .milliseconds(355))
+    f.resumeClosedNotch()          // the closed notch's 0.40 s check
+    try await Task.sleep(for: .milliseconds(180))
+    check(f.showPermissionNotice && f.notchVM.notchState == .peeking && f.shownPermission?.id == "p1",
+          "at 0.58 s the 권한 드롭다운 is on screen")
+    f.permissionCenter.queue = []
+    f.handlePermissionQueue([])
+    check(showsCodex(f, c) && !f.showPermissionNotice, "decided: the question follows")
+    //    restorePeek with a queued request goes to it first.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [q])
+    f.permissionCenter.queue = [.init(id: "p2")]
+    f.restorePeek()
+    check(f.showPermissionNotice && f.shownPermission?.id == "p2", "restorePeek shows a queued request first")
+    //    A 완료 드롭다운 ending on a closed notch hands over too.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    f.codexManager.pendingInputRequests = [c]
+    f.codexInputRequest = c
+    f.handleCompletedTurn(turn("other"), .claude)
+    f.notchVM.close()
+    f.dismissDoneNotice()
+    check(showsCodex(f, c) && f.doneNotice == nil, "a 완료 드롭다운 ending on a closed notch brings the question back")
+    print("PASS: question revival review 2: delivered Codex answers stay down, Claude kept over a re-ordered Codex list, queued permission first")
+
+    // 2026-11-27 third review 1. A 권한 드롭다운 covers a delivered Codex card and ends: the card is not opened
+    //    again; the flag is cleared and the notch folds, or another unanswered question takes over.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [c])
+    f.codexManager.sentInputRequests[c.id] = .delivered
+    f.permissionCenter.queue = [.init(id: "p1")]
+    f.handlePermissionQueue(f.permissionCenter.queue)
+    check(f.showPermissionNotice && f.showQuestionNotice, "the 권한 드롭다운 covers the 보냈어요 card")
+    f.permissionCenter.queue = []
+    f.handlePermissionQueue([])
+    try await fold()
+    check(f.notchVM.notchState == .closed && !f.showQuestionNotice, "the delivered card is cleared, the notch folded")
+    f.reviveAfterClose()
+    check(f.notchVM.notchState == .closed, "...and it stays down")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [q])
+    setCodex(f, [c])
+    f.codexManager.sentInputRequests[c.id] = .delivered
+    f.permissionCenter.queue = [.init(id: "p1")]
+    f.handlePermissionQueue(f.permissionCenter.queue)
+    f.permissionCenter.queue = []
+    f.handlePermissionQueue([])
+    check(showsClaude(f, q), "another unanswered question takes over from the delivered card")
+    //    Not covered: the 보냈어요 card the user is looking at stays when a notice under it ends.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [c])
+    f.codexManager.sentInputRequests[c.id] = .delivered
+    f.showSpeedNotice = true
+    f.dismissSpeedNotice()
+    check(showsCodex(f, c), "a speed notice ending under it leaves the 보냈어요 card")
+    f.handleCompletedTurn(turn("other"), .claude)
+    f.pendingDoneNotice = nil
+    check(showsCodex(f, c), "so does a finish (it waits behind)")
+
+    // 2. A delivered Codex request with two questions: put away, a partial answer arriving (same id) doesn't reopen
+    //    it; on screen, the partial update re-fits the card that stays.
+    let two = CodexInputRequest(id: "two", questions: [AgentInputQuestion(header: "Q1", question: "첫째", options: []),
+                                                       AgentInputQuestion(header: "Q2", question: "둘째", options: [])])
+    var partial = two
+    partial.answeredQuestionIndices = [0]
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [two])
+    f.codexManager.sentInputRequests[two.id] = .delivered
+    f.putAwayQuestion()
+    try await fold()
+    setCodex(f, [partial])
+    check(!f.showQuestionNotice && f.notchVM.notchState == .closed, "a put-away delivered card stays down on a partial update")
+    f.reviveAfterClose()
+    check(f.notchVM.notchState == .closed, "...also after a close")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [two])
+    f.codexManager.sentInputRequests[two.id] = .delivered
+    setCodex(f, [partial])
+    check(showsCodex(f, partial), "on screen, the partial update keeps the 보냈어요 card, re-fitted")
+    print("PASS: question revival review 3: covered delivered cards cleared or handed over, put-away delivered cards stay down")
+
+    // 2026-11-27 fourth review. Going to a session from the 전체 패널 (NEEDS YOU 카드, 세션 화면, the permission
+    //    card): that session's questions stay down once the notch closes; another session's comes back at 0.40 s.
+    func panelFixture() -> QuestionReviveFixture {
+        let f = QuestionReviveFixture(notchVM: NotchViewModel())
+        var s1 = ClaudeCodeState(); s1.pendingInputRequests = [q]
+        var s2 = ClaudeCodeState(); s2.pendingInputRequests = [q2]
+        var cs = CodexState(); cs.pendingInputRequest = c
+        f.claudeCodeManager.sessionStates = ["s1": s1, "s2": s2]
+        f.codexManager.sessionStates = ["cs": cs]
+        f.claudeCodeManager.pendingInputRequests = [q, q2]
+        f.codexManager.pendingInputRequests = [c]
+        f.notchVM.open()
+        return f
+    }
+    let goes: [(String, (QuestionReviveFixture) -> Void, Set<String>)] = [
+        ("NEEDS YOU · Claude/agy", { $0.openSessionFromPanel(.claude, "s1", requestId: "q") }, ["q"]),
+        ("NEEDS YOU · Codex", { $0.openSessionFromPanel(.codex, "cs", requestId: "c") }, ["c"]),
+        ("세션 화면 (Claude)", { $0.openSessionFromPanel(.claude, "s2") }, ["q2"]),
+        ("세션 화면 (Codex)", { $0.openSessionFromPanel(.codex, "cs") }, ["c"]),
+        ("권한 카드", { $0.openSessionFromPanel(.claude, "s1") }, ["q"]),
+    ]
+    for (name, go, away) in goes {
+        let f = panelFixture()
+        go(f)
+        check(f.notchVM.notchState == .closed && f.focused.count == 1, "\(name): went to the session, panel closed")
+        try await Task.sleep(for: .milliseconds(400))
+        f.resumeClosedNotch()       // the closed notch's 0.40 s check
+        let shown = f.codexInputRequest?.id ?? f.claudeInputRequest?.id
+        check(f.showQuestionNotice && f.notchVM.notchState == .peeking, "\(name): another session's question comes back")
+        check(shown.map { !away.contains($0) } == true, "\(name): not the one just gone to (\(shown ?? "-"))")
+        check(away.isSubset(of: f.putAwayQuestionIDs), "\(name): put away")
+    }
+    //    Only that session: going to s1 and s2 and the Codex session leaves nothing to bring back.
+    f = panelFixture()
+    f.openSessionFromPanel(.claude, "s1", requestId: "q")
+    f.putAwayQuestions(for: .claude, sessionId: "s2")
+    f.putAwayQuestions(for: .codex, sessionId: "cs")
+    f.resumeClosedNotch()
+    check(f.notchVM.notchState == .closed && !f.showQuestionNotice, "all put away: nothing comes back")
+    print("PASS: question revival review 4: going to a session from the 전체 패널 keeps its questions down, others come back")
+
+    // 2026-11-27 fifth review. No question flag stays up on a closed notch with nothing to bring back, and a finish
+    //    that waited behind one shows. 1: the last waiting Codex question, gone to from the 전체 패널.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    var csOnly = CodexState(); csOnly.pendingInputRequest = c
+    f.codexManager.sessionStates = ["cs": csOnly]
+    setCodex(f, [c])
+    f.notchVM.open()
+    f.openSessionFromPanel(.codex, "cs", requestId: "c")
+    check(!f.showQuestionNotice, "the flag goes with the question gone to")
+    try await Task.sleep(for: .milliseconds(400))
+    f.resumeClosedNotch()
+    check(f.notchVM.notchState == .closed && !f.showQuestionNotice, "closed, no flag after 0.40 s")
+    f.handleCompletedTurn(turn("other"), .claude)
+    check(f.doneNotice != nil && f.pendingDoneNotice == nil && f.notchVM.notchState == .peeking,
+          "the next finish shows at once instead of waiting")
+    // 2. A delivered card, or a next-step box, with the panel opened over it and closed again.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setCodex(f, [c])
+    f.codexManager.sentInputRequests[c.id] = .delivered
+    f.notchVM.open()
+    f.notchVM.close()
+    f.clearStaleCoveredQuestion()   // what the closed notch does at once
+    check(!f.showQuestionNotice, "a delivered card's flag goes when the notch closes")
+    f.resumeClosedNotch()
+    f.handleCompletedTurn(turn("other"), .claude)
+    check(f.doneNotice != nil && f.pendingDoneNotice == nil, "the next finish shows (delivered)")
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [box("b")])
+    f.notchVM.open()
+    f.notchVM.close()
+    f.clearStaleCoveredQuestion()
+    try await Task.sleep(for: .milliseconds(400))
+    f.resumeClosedNotch()
+    check(f.notchVM.notchState == .closed && !f.showQuestionNotice, "a next-step box doesn't come back, and leaves no flag")
+    f.handleCompletedTurn(turn("other"), .claude)
+    check(f.doneNotice != nil && f.pendingDoneNotice == nil, "the next finish shows (next-step box)")
+    //    A real question still waiting keeps its flag through the closed notch's first look, then comes back.
+    f = QuestionReviveFixture(notchVM: NotchViewModel())
+    setClaude(f, [q])
+    f.notchVM.open()
+    f.notchVM.close()
+    f.clearStaleCoveredQuestion()
+    check(f.showQuestionNotice, "a question worth bringing back keeps its flag")
+    f.handleCompletedTurn(turn("other"), .claude)
+    check(f.pendingDoneNotice != nil && f.doneNotice == nil, "so a finish in the 0.40 s waits behind it")
+    f.resumeClosedNotch()
+    check(showsClaude(f, q), "and the question comes back")
+    // 3. A finish that waited, on a closed notch: shown if under 60 s old, dropped if older.
+    func waiting(_ age: TimeInterval) -> QuestionReviveFixture {
+        let f = QuestionReviveFixture(notchVM: NotchViewModel())
+        var notice = QuestionReviveFixture.DoneNotice(source: .claude, turn: turn("other"), projectName: "p")
+        notice.at = Date().addingTimeInterval(-age)
+        f.pendingDoneNotice = notice
+        return f
+    }
+    f = waiting(5)
+    f.resumeClosedNotch()
+    check(f.doneNotice != nil && f.pendingDoneNotice == nil && f.notchVM.notchState == .peeking, "resumeClosedNotch: a recent finish shows")
+    f = waiting(61)
+    f.resumeClosedNotch()
+    check(f.doneNotice == nil && f.pendingDoneNotice == nil && f.notchVM.notchState == .closed, "...an old one is dropped")
+    f = waiting(5)
+    f.claudeCodeManager.pendingInputRequests = []
+    f.claudeInputRequest = q
+    f.showQuestionNotice = true      // held behind a permission request that has since gone
+    f.dismissQuestionNotice()
+    check(f.doneNotice != nil && f.pendingDoneNotice == nil && !f.showQuestionNotice, "dismissQuestionNotice on a closed notch: the finish shows")
+    f = waiting(61)
+    f.showQuestionNotice = true
+    f.dismissQuestionNotice()
+    check(f.doneNotice == nil && f.pendingDoneNotice == nil && f.notchVM.notchState == .closed, "...an old one is dropped")
+    print("PASS: question revival review 5: no question flag left on a closed notch, waiting finishes shown (under 60 s) or dropped")
 }

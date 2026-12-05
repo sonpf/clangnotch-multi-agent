@@ -112,6 +112,10 @@ struct GlowSweepText: ViewModifier {
     var bright: Color
     var secondary: Color? = nil
     var secondaryBright: Color? = nil
+    /// A third agent at once (Claude + Codex + Gemini, 2026-11-26): the three take turns. Without
+    /// it the one- and two-colour sweeps are exactly as before.
+    var tertiary: Color? = nil
+    var tertiaryBright: Color? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ViewBuilder
@@ -131,12 +135,26 @@ struct GlowSweepText: ViewModifier {
         return Color(nsColor: blended)
     }
 
+    /// Colours in turn, each eased into the next over one 9 s round (two colours keep their own
+    /// 6 s cos blend). `t` is seconds.
+    static func cycle(_ colors: [Color], _ t: Double) -> Color {
+        guard colors.count > 1 else { return colors.first ?? .clear }
+        let u = (t / 9).truncatingRemainder(dividingBy: 1) * Double(colors.count)
+        let i = Int(u) % colors.count
+        let f = u - Double(Int(u))
+        let eased = 0.5 - 0.5 * cos(.pi * f)
+        return blend(colors[i], colors[(i + 1) % colors.count], eased)
+    }
+
     private func sweep(_ content: Content) -> some View {
         TimelineView(.animation(minimumInterval: 1.0 / 25.0, paused: reduceMotion)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let mix = secondary == nil ? 0 : 0.5 - 0.5 * cos(2 * .pi * t / 6)
-            let base = Self.blend(bright, secondaryBright, mix)
-            let band = Self.blend(Self.blend(color, secondary, mix), .white, 0.65)
+            let three: [Color]? = secondary.flatMap { second in tertiary.map { [color, second, $0] } }
+            let base = three != nil
+                ? Self.cycle([bright, secondaryBright ?? secondary!, tertiaryBright ?? tertiary!], t)
+                : Self.blend(bright, secondaryBright, mix)
+            let band = Self.blend(three.map { Self.cycle($0, t) } ?? Self.blend(color, secondary, mix), .white, 0.65)
             let phase = reduceMotion ? 0.5 : (t.truncatingRemainder(dividingBy: 3)) / 3
             let center = phase * 1.6 - 0.3
             // The band's end points move, not its stops: past either end of the text the
@@ -155,6 +173,8 @@ struct StatusDot: View {
     var active: Bool
     var color: Color
     var secondary: Color? = nil
+    /// Third colour, as in GlowSweepText; nil keeps the old dot.
+    var tertiary: Color? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -163,7 +183,9 @@ struct StatusDot: View {
             let moving = active && !reduceMotion
             let mix = moving && secondary != nil ? 0.5 - 0.5 * cos(2 * .pi * t / 6) : 0
             let wave = moving ? 0.5 + 0.5 * cos(2 * .pi * t / 2.4) : 1
-            let fill = active ? GlowSweepText.blend(color, secondary, mix) : NotchPalette.ink.opacity(0.35)
+            let three: [Color]? = moving ? secondary.flatMap { second in tertiary.map { [color, second, $0] } } : nil
+            let tinted = three.map { GlowSweepText.cycle($0, t) } ?? GlowSweepText.blend(color, secondary, mix)
+            let fill = active ? tinted : NotchPalette.ink.opacity(0.35)
             Circle()
                 .fill(fill)
                 .frame(width: 7, height: 7)

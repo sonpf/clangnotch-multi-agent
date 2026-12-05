@@ -4,7 +4,7 @@ import SwiftUI
 /// The borderless, see-through window the notch is drawn in. It is far larger than the
 /// visible notch; `UICoordinator` lets clicks through everywhere outside
 /// `notchInteractiveSize` / `notchInteractiveShape`.
-final class NotchPanel: NSPanel {
+final class NotchPanel: NSPanel, KeyboardHoldingPanel {
     var notchInteractiveSize = CGSize(width: 250, height: 40)
     var notchInteractiveShape: NotchShape?
 
@@ -43,6 +43,14 @@ final class NotchPanel: NSPanel {
         contentView = container
     }
 
-    override var canBecomeKey: Bool { false }
+    /// True only while the user types an answer into the notch (`NotchTextField`): the panel stays
+    /// non-activating, so the keys come here without bringing ClangNotch forward.
+    var acceptsKeyboard = false
+    override var canBecomeKey: Bool { acceptsKeyboard }
+    func takeKeys() { makeKey() }
+    func giveBackKeys() {
+        makeFirstResponder(nil)
+        resignKey()
+    }
     override var canBecomeMain: Bool { false }
 }

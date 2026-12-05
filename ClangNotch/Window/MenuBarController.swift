@@ -21,6 +21,12 @@ final class MenuBarController: NSObject {
     private static let claudeColors = [NSColor(srgbRed: 1.0, green: 0.62, blue: 0.18, alpha: 1), NSColor(srgbRed: 1.0, green: 0.31, blue: 0.48, alpha: 1)]
     private static let codexColors = [NSColor(srgbRed: 0.18, green: 0.49, blue: 1.0, alpha: 1), NSColor(srgbRed: 0.15, green: 0.83, blue: 0.90, alpha: 1)]
     private static let bothColors: [NSColor] = [.systemOrange, .systemBlue]
+    // Gemini (agy) in its own green, as in the notch (2026-11-26).
+    private static let geminiGreen = NSColor(srgbRed: 0.06, green: 0.84, blue: 0.63, alpha: 1)
+    private static let geminiColors = [geminiGreen, NSColor(srgbRed: 0.36, green: 0.95, blue: 0.78, alpha: 1)]
+    private static let claudeGeminiColors: [NSColor] = [.systemOrange, geminiGreen]
+    private static let codexGeminiColors: [NSColor] = [.systemBlue, geminiGreen]
+    private static let allThreeColors: [NSColor] = [.systemOrange, .systemBlue, geminiGreen]
     // Idle is the same notch in a mid grey: a thin outline vanished next to the white
     // template icons around it. Colour alone separates idle from the flowing states.
     private static let idleGray = NSColor(white: 0.75, alpha: 1)
@@ -34,6 +40,13 @@ final class MenuBarController: NSObject {
             .sink { [weak self] _ in
                 self?.updateMenuBarVisibility()
             }
+        // A source switched on or off in 설정 (showSourceClaudeCode / showSourceCodex) changes what
+        // the icon counts, so an icon already up repaints too, not only a new one (2026-11-26 review).
+        // objectWillChange fires before the mutation: settle briefly before reading, as below.
+        AppSettings.shared.objectWillChange
+            .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateIconForCurrentState() }
+            .store(in: &cancellables)
 
         // Tethering at a saved place turns the icon red.
         TetherPlaceMonitor.shared.$activePlaceName
@@ -154,12 +167,18 @@ final class MenuBarController: NSObject {
                 button.image = Self.notchGlyph(colors: [Self.idleGray])
                 staticIconKey = "idle"
             }
-        case .working(let claude, let codex, _):
-            let key: String
+        case .working(let mix, _):
+            let key = mix.paletteKey
             let colors: [NSColor]
-            if claude && codex { key = "both"; colors = Self.bothColors }
-            else if claude { key = "claude"; colors = Self.claudeColors }
-            else { key = "codex"; colors = Self.codexColors }
+            switch key {
+            case "claude+codex+gemini": colors = Self.allThreeColors
+            case "claude+codex": colors = Self.bothColors
+            case "claude+gemini": colors = Self.claudeGeminiColors
+            case "codex+gemini": colors = Self.codexGeminiColors
+            case "gemini": colors = Self.geminiColors
+            case "codex": colors = Self.codexColors
+            default: colors = Self.claudeColors
+            }
             staticIconKey = nil
             startAnimation(key: key, colors: colors)
         case .needsPermission, .awaitingAnswer:
@@ -238,9 +257,16 @@ final class MenuBarController: NSObject {
             path.line(to: NSPoint(x: 1.5, y: 7.5))
             path.close()
             colors[0].set()
-            if colors.count > 1,
-               let gradient = NSGradient(colorsAndLocations: (colors[0], 0), (colors[1], 0.25), (colors[0], 0.5),
-                                         (colors[1], 0.75), (colors[0], 1)) {
+            // Two colours exactly as before; three (Claude + Codex + Gemini, 2026-11-26) run
+            // c0→c1→c2 twice in the same span, so the period and the sliding stay the same.
+            let gradient: NSGradient? = colors.count > 2
+                ? NSGradient(colorsAndLocations: (colors[0], 0), (colors[1], 1.0 / 6), (colors[2], 2.0 / 6),
+                             (colors[0], 0.5), (colors[1], 4.0 / 6), (colors[2], 5.0 / 6), (colors[0], 1))
+                : colors.count > 1
+                ? NSGradient(colorsAndLocations: (colors[0], 0), (colors[1], 0.25), (colors[0], 0.5),
+                             (colors[1], 0.75), (colors[0], 1))
+                : nil
+            if let gradient {
                 // Two periods across 4× the glyph width, starting one period to the left so the
                 // visible window never leaves it; increasing phase slides the pattern rightward.
                 path.addClip()

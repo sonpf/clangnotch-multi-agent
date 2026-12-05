@@ -38,6 +38,9 @@ final class CodexManager: ObservableObject {
     @Published private(set) var nextRateLimitRefreshAt: Date?
     private var primaryRateLimitUpdatedAt = Date.distantPast
     private var secondaryRateLimitUpdatedAt = Date.distantPast
+    /// When the shown plan was reported: an older session file read later must not bring an
+    /// old plan back (2026-11-17: "plus" files from before the change sat beside "prolite" ones).
+    private var planTypeUpdatedAt = Date.distantPast
 
     /// Per-session state tracking
     @Published private(set) var sessionStates: [String: CodexState] = [:]
@@ -61,52 +64,97 @@ final class CodexManager: ObservableObject {
         }
     }
 
-    /// Questions whose answer is on its way to the Codex app, so a second tap can't send a second message.
-    private var answeringInputRequestIDs: Set<String> = []
+    /// Questions whose answer is on its way to Codex, so a second tap can't send a second message.
+    private var answeringInputRequests = CodexQuestionRoute.InFlight()
 
-    /// Whether the 질문 드롭다운 can answer this question itself: every question has options
-    /// to pick from, and it is one of the two kinds with a way in. A Codex app question that
-    /// outlives its turn (`request_user_input_async`) goes through the app; a terminal
-    /// session's `request_user_input` (Plan mode) goes through the shared daemon. The app's own
-    /// Plan mode questions have neither.
-    func canAnswerFromNotch(_ request: CodexInputRequest, sessionId: String) -> Bool {
-        guard request.questions.allSatisfy({ !$0.options.isEmpty }) else { return false }
-        // A session on an SSH host: Codex's sockets there are out of reach.
-        guard !isRemote(sessionId) else { return false }
-        // The TUI leaves this file for each of its threads; app and phone threads have none.
-        return request.isAsync || FileManager.default.fileExists(
-            atPath: NSHomeDirectory() + "/.codex/tui-thread-reference-capabilities/" + sessionId)
+    /// What happened to a pick typed into a terminal thread; the card says so. The card itself
+    /// goes once the reply is in the transcript.
+    @Published private(set) var sentInputRequests: [String: CodexQuestionRoute.Sent] = [:]
+
+    /// The TUI leaves this file for each of its threads; app and phone threads have none.
+    private func isTerminalThread(_ sessionId: String) -> Bool {
+        FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.codex/tui-thread-reference-capabilities/" + sessionId)
     }
 
-    /// The 질문 드롭다운's answer to a Codex question. `answers` maps each question's text to
-    /// the picked label. If Codex can't take it, go to the session instead.
-    func answerInputRequest(_ request: CodexInputRequest, sessionId: String, answers: [String: Any]) {
+    /// Whether the 질문 드롭다운 can answer this question itself: every question has options
+    /// to pick from, and its kind has a way in (`CodexQuestionRoute`). An async question
+    /// (`request_user_input_async`) goes through the app for an app thread and is typed into the
+    /// terminal for a terminal thread; a terminal session's `request_user_input` (Plan
+    /// mode) goes through the shared daemon while its socket is there. The app's own Plan mode
+    /// questions have no way in.
+    func canAnswerFromNotch(_ request: CodexInputRequest, sessionId: String) -> Bool {
+        // An async question may leave out options to ask for typed text (2026-11-17: a mixed form
+        // showed no buttons at all); both of its ways in carry text. Plan mode's daemon takes labels only.
+        guard !request.questions.isEmpty,
+              request.isAsync || request.questions.allSatisfy({ !$0.options.isEmpty }) else { return false }
+        // A session on an SSH host: Codex's sockets there are out of reach.
+        guard !isRemote(sessionId) else { return false }
+        return CodexQuestionRoute.canAnswer(
+            isAsync: request.isAsync, isTerminalThread: isTerminalThread(sessionId),
+            terminalAvailable: FileManager.default.isExecutableFile(atPath: CodexTerminalInput.cmuxPath),
+            daemonAvailable: FileManager.default.fileExists(atPath: CodexDaemonIPC.defaultSocketPath))
+    }
+
+    /// The 질문 드롭다운's answer to a Codex question. `answers` holds each question's answer by its
+    /// index (picked option or typed text), so questions worded alike keep their own answers.
+    /// If Codex can't take it, go to the session instead.
+    func answerInputRequest(_ request: CodexInputRequest, sessionId: String, answers: [Int: AgentAnswer]) {
         // `--demo`: the script takes the pick and drops its question, like a Claude one.
         if DemoMode.isActive {
             DemoDriver.shared.answer(sessionId: sessionId)
             return
         }
-        let picked = request.questions.enumerated().compactMap { index, question in
-            (answers[question.question] as? String).map { (index: index, question: question.question, answer: $0) }
-        }
-        guard picked.count == request.questions.count, !answeringInputRequestIDs.contains(request.id) else { return }
-        // The app takes the answer as the user's next message; the daemon as the tool's result.
-        let send: @Sendable () -> CodexAppIPC.Outcome
-        if request.isAsync {
-            guard let text = CodexAppIPC.questionReply(callId: request.id, answers: picked) else { return }
-            send = { CodexAppIPC.startTurn(threadId: sessionId, text: text) }
-        } else {
+        let picked = CodexQuestionRoute.picked(request.questions, answers: answers)
+        guard picked.count == request.questions.count, !answeringInputRequests.ids.contains(request.id) else { return }
+        // An async answer is the user's next message (the app's socket for an app thread,
+        // `codex queue` for a terminal one); the daemon takes a Plan mode answer as the tool's result.
+        let route = CodexQuestionRoute.route(isAsync: request.isAsync, isTerminalThread: isTerminalThread(sessionId))
+        let send: @Sendable () -> (CodexAppIPC.Outcome, CodexQuestionRoute.Sent?)
+        switch route {
+        case .app:
+            guard let text = CodexAppIPC.questionReply(
+                callId: request.id, answers: picked.map { (index: $0.index, question: $0.question, answer: $0.answer) }) else { return }
+            send = { (CodexAppIPC.startTurn(threadId: sessionId, text: text), nil) }
+        case .terminal:
+            let questions = request.questions.map(\.question)
+            // The picked option's own index, not the first label that matches; typed text has no number.
+            let numbered = picked.map { (index: $0.index, option: $0.option, answer: $0.answer) }
+            let text = CodexTerminalInput.message(callId: request.id, questions: questions, answers: numbered)
+            send = {
+                guard let text else {
+                    let result = CodexTerminalInput.Result.refused(CodexTerminalInput.Refusal.tooLong.text)
+                    return (CodexQuestionRoute.outcome(result), CodexQuestionRoute.sent(result))
+                }
+                let result: CodexTerminalInput.Result
+                let resolve = {
+                    CodexTerminalInput.target(
+                        sessionId: sessionId, registry: CodexTerminalInput.loadRegistry(),
+                        terminalState: { CodexTerminalInput.loadTerminalState(surface: $0) },
+                        liveCodex: { CodexTerminalInput.isLiveCodex(pid: $0, startSeconds: $1, startMicroseconds: $2) })
+                }
+                switch resolve() {
+                case .success(let target):
+                    // Same tab, same Codex process, same conversation once more, right before typing.
+                    result = CodexTerminalInput.send(text, to: target, stillTarget: { (try? resolve().get()) == target })
+                case .failure(let why): result = .refused(why.text)
+                }
+                return (CodexQuestionRoute.outcome(result), CodexQuestionRoute.sent(result))
+            }
+        case .daemon:
             let labels = picked.map(\.answer)
-            send = { CodexDaemonIPC.answerQuestion(threadId: sessionId, callId: request.id, labels: labels) }
+            send = { (CodexDaemonIPC.answerQuestion(threadId: sessionId, callId: request.id, labels: labels), nil) }
         }
-        answeringInputRequestIDs.insert(request.id)
+        guard answeringInputRequests.begin(request.id) else { return }
+        // A new pick replaces an earlier refusal note.
+        sentInputRequests[request.id] = nil
         Task.detached(priority: .userInitiated) {
-            let outcome = send()
-            debugLog("[Codex] Question \(request.id.prefix(13)) answered from the notch: \(outcome)")
-            guard case .refused = outcome else { return }
+            let (outcome, sent) = send()
+            debugLog("[Codex] Question \(request.id.prefix(13)) answered from the notch via \(route): \(outcome)")
             await MainActor.run {
                 let manager = CodexManager.shared
-                manager.answeringInputRequestIDs.remove(request.id)
+                if let sent { manager.sentInputRequests[request.id] = sent }
+                guard case .refused = outcome else { return }
+                manager.answeringInputRequests.finish(request.id, outcome)
                 if let session = manager.availableSessions.first(where: { $0.id == sessionId }) {
                     manager.focusApp(for: session)
                 }
@@ -514,6 +562,7 @@ final class CodexManager: ObservableObject {
             rateLimits = CodexRateLimits()
             primaryRateLimitUpdatedAt = .distantPast
             secondaryRateLimitUpdatedAt = .distantPast
+            planTypeUpdatedAt = .distantPast
             nextRateLimitRefreshAt = nil
         }
     }
@@ -670,7 +719,7 @@ final class CodexManager: ObservableObject {
             parseDirectRateLimitWindow(raw["secondary"] as? [String: Any])
         ].compactMap { $0 }
 
-        let direct = CodexRateLimits(
+        var direct = CodexRateLimits(
             primary: windows.first(where: { $0.windowMinutes < 1_440 }),
             secondary: windows.first(where: { $0.windowMinutes >= 1_440 }),
             planType: raw["planType"] as? String,
@@ -681,6 +730,9 @@ final class CodexManager: ObservableObject {
         guard direct.hasData else { return }
 
         let now = Date()
+        // The account read is the newest word on the plan; without one, keep the plan already known.
+        (direct.planType, planTypeUpdatedAt) = CodexRateLimits.newerPlan(
+            shown: rateLimits.planType, shownAt: planTypeUpdatedAt, incoming: direct.planType, at: now)
         rateLimits = direct
         // A window absent from this authoritative read doesn't exist; stop older JSONL
         // snapshots from bringing it back.
@@ -1371,7 +1423,8 @@ final class CodexManager: ObservableObject {
             merged.secondary = incoming.secondary
             secondaryRateLimitUpdatedAt = timestamp
         }
-        merged.planType = incoming.planType ?? merged.planType
+        (merged.planType, planTypeUpdatedAt) = CodexRateLimits.newerPlan(
+            shown: merged.planType, shownAt: planTypeUpdatedAt, incoming: incoming.planType, at: timestamp)
         rateLimits = merged
     }
 

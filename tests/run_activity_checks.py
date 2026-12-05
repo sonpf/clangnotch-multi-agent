@@ -48,6 +48,7 @@ final class ClaudeFixture {
     var sessionStates = ["s": ClaudeCodeState()]
     var sessionScanTimer: Bool? = true
     var remoteSessions: [String: ClaudeSession] = [:]
+    var agyTurnInputs: [String: String] = [:]
     var availableSessions: [ClaudeSession] = []
     var sessionJSONLPaths = ["s": "/test.jsonl"]
     var completedQuestionHookIDs: [String: Set<String>] = [:]
@@ -77,7 +78,9 @@ end = claude.index('\n    ]', start) + len('\n    ]')
 swift += claude[start:end].replace('private static let', 'static let', 1) + '\n'
 start = claude.index('    private static func sessionTitle(')
 swift += claude[start:claude.index('\n    }', start) + len('\n    }')].replace('private static', 'static', 1) + '\n'
-for name in ['parseMessageForSession','parseJSONLLineForSession','syncStateIfSelected','clearPermissionCheckForSession','handleLocalQuestionHook','handleNotificationHook','handleRemoteHook','loadRecentHistoryForSession','readNewSessionDataForSession','markAllSessionsIdle','dismissInputRequest','dismissPermission','applyTodoTool','endContinuedSession']:
+start = claude.index('    static func agyQuestionInput(')
+swift += claude[start:claude.index('\n    }', start) + len('\n    }')] + '\n'
+for name in ['parseMessageForSession','parseJSONLLineForSession','syncStateIfSelected','clearPermissionCheckForSession','handleLocalQuestionHook','handleNotificationHook','handleRemoteHook','applyHookEvent','handleAgyHook','holdAgyQuestion','finishAgyQuestion','loadRecentHistoryForSession','readNewSessionDataForSession','markAllSessionsIdle','dismissInputRequest','dismissPermission','applyTodoTool','endContinuedSession']:
     swift += method(claude, name) + '\n'
 swift += '}\nfinal class CodexFixture {\n' + common + '''
     var state = CodexState()
@@ -317,6 +320,53 @@ swift += '''}
         remote.handleRemoteHook(host: "fixture", json: ["session_id":"remote", "hook_event_name":"PreToolUse", "tool_use_id":"cancel-q", "tool_name":"AskUserQuestion", "tool_input":questionInput])
         remote.handleRemoteHook(host: "fixture", json: ["session_id":"remote", "hook_event_name":"Stop"])
         precondition(remote.sessionStates[remoteId]?.isAwaitingInput == false)
+
+        // agy (Antigravity CLI) through /agy-hook, 2026-11-21: one row per conversation, a turn per user input,
+        // its ask_question shown as a question, Done only for a normal end, gone at SessionEnd
+        let g = ClaudeFixture()
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"SessionStart", "cwd":"/w", "clangnotch_pid":42])
+        let gid = g.remoteSessions["g1"]!.id
+        precondition(g.remoteSessions["g1"]!.isAgy && g.remoteSessions["g1"]!.pid == 42 && g.remoteSessions["g1"]!.remoteHost == nil)
+        precondition(g.sessionStates[gid]?.turnStartTime == nil && g.sessionStates[gid]?.entrypoint == .terminal)
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"PreInvocation", "turnKey":"k-hi"])
+        let started = g.sessionStates[gid]?.turnStartTime
+        precondition(started != nil, "a model call opens the turn")
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"PreInvocation", "turnKey":"k-hi"])
+        precondition(g.sessionStates[gid]?.turnStartTime == started, "further model calls of the same turn do not restart it")
+        let agyQuestion: [String: Any] = ["id":"aq1", "name":"ask_question", "args":["questions":[["question":"색은?", "options":["빨강","파랑"]]]]]
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"PreToolUse", "toolCall":agyQuestion])
+        precondition(g.sessionStates[gid]?.isAwaitingInput == true)
+        precondition(g.sessionStates[gid]?.pendingInputRequests.first?.questions.first?.options.map(\.label) == ["빨강","파랑"])
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"PostToolUse", "toolCall":["id":"aq1", "name":"ask_question"]])
+        precondition(g.sessionStates[gid]?.isAwaitingInput == false, "answered in agy")
+        g.lastCompletedTurn = nil
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"Stop", "terminationReason":"NO_TOOL_CALL"])
+        precondition(g.lastCompletedTurn?.sessionId == gid && g.sessionStates[gid]?.turnStartTime == nil, "Done")
+        g.lastCompletedTurn = nil
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"PreInvocation", "turnKey":"k-next"])
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"PreToolUse", "toolCall":agyQuestion])
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"Stop", "terminationReason":"USER_CANCELED"])
+        precondition(g.lastCompletedTurn == nil && g.sessionStates[gid]?.isAwaitingInput == false && g.sessionStates[gid]?.turnStartTime == nil, "Esc: no Done")
+        // the notch question tool's question lands in the same row, only for that conversation's own agy process
+        let toolQuestion = AgyQuestionAnswers.parse(try! JSONSerialization.data(withJSONObject: ["conversationId":"g1", "requestId":"mq1", "pid":42,
+            "surfaceId":"70A834F2-1B19-46B8-9653-E50CC4529D5C", "questions":[["id":"a", "question":"Q", "options":["x","y"]]]]))!
+        precondition(g.holdAgyQuestion(toolQuestion) == gid && g.sessionStates[gid]?.pendingInputRequests.last?.id == "mq1")
+        precondition(g.remoteSessions["g1"]?.agySurfaceId == "70A834F2-1B19-46B8-9653-E50CC4529D5C" && g.remoteSessions.count == 1)
+        let foreign = AgyQuestionAnswers.parse(try! JSONSerialization.data(withJSONObject: ["conversationId":"g1", "requestId":"mq2", "pid":43,
+            "questions":[["id":"a", "question":"Q"]]]))!
+        precondition(g.holdAgyQuestion(foreign) == nil, "another process cannot ask in this row")
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"PreToolUse", "toolCall":["id":"m1", "name":"mcp_agy-notch_ask_user_via_notch", "args":[:]]])
+        precondition(g.sessionStates[gid]?.pendingInputRequests.count == 1, "the tool call itself is not shown twice")
+        g.finishAgyQuestion(sessionId: gid, requestId: "mq1")
+        precondition(g.sessionStates[gid]?.pendingInputRequests.isEmpty == true)
+        g.handleAgyHook(json: ["conversationId":"g1", "hookEventName":"SessionEnd"])
+        precondition(g.remoteSessions["g1"] == nil && g.sessionStates[gid] == nil)
+        g.handleAgyHook(json: ["hookEventName":"PreInvocation"])
+        g.handleAgyHook(json: ["conversationId":"g0", "hookEventName":"PreInvocation", "turnKey":"k"])
+        precondition(g.remoteSessions["g0"] == nil, "no agy process: no row")
+        g.sessionScanTimer = nil
+        g.handleAgyHook(json: ["conversationId":"g2", "hookEventName":"PreInvocation", "turnKey":"k-x"])
+        precondition(g.remoteSessions.isEmpty, "no id or tracking off: nothing")
 
         let x = CodexFixture()
         var xs = CodexState()

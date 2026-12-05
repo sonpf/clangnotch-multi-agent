@@ -5,8 +5,11 @@ import Network
 final class HookHTTPServer {
     enum Route {
         case claudeHook
+        case questionHook
         case permissionHook
         case nextStepHook
+        case agyHook
+        case agyQuestionHook
         case other
     }
 
@@ -125,7 +128,7 @@ private final class HTTPConnectionHandler {
 
         let body = Data(buffer.prefix(contentLength))
         buffer.removeSubrange(0..<contentLength)
-        if route == .permissionHook || route == .nextStepHook {
+        if route == .questionHook || route == .permissionHook || route == .nextStepHook || route == .agyQuestionHook {
             // Held open: the answer comes from the notch, or nothing after its time limit.
             let reply = HookReply { [weak self] body in self?.sendResponseAndFinish(status: 200, body: body) }
             heldReply = reply
@@ -184,11 +187,20 @@ private final class HTTPConnectionHandler {
         if path.hasSuffix("/claude-hook") {
             return .claudeHook
         }
+        if path.hasSuffix("/question-hook") {
+            return .questionHook
+        }
         if path.hasSuffix("/permission-hook") {
             return .permissionHook
         }
         if path.hasSuffix("/next-step-hook") {
             return .nextStepHook
+        }
+        if path.hasSuffix("/agy-hook") {
+            return .agyHook
+        }
+        if path.hasSuffix("/agy-question-hook") {
+            return .agyQuestionHook
         }
         return .other
     }

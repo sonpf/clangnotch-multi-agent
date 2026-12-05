@@ -3,25 +3,33 @@ import SwiftUI
 /// What the menu bar icon and the popover header summarise. Both read this so they agree.
 enum MenuBarActivity: Equatable {
     case idle
-    case working(claude: Bool, codex: Bool, count: Int)
+    /// Gemini (agy) rows are counted apart from Claude ones (2026-11-26).
+    case working(AgentMix, count: Int)
     case needsPermission(Int)
     case awaitingAnswer(Int)
 
     @MainActor static var current: MenuBarActivity {
-        let questions = ClaudeCodeManager.shared.sessionsAwaitingInput.count + CodexManager.shared.pendingInputRequests.count
+        // A source switched off in 설정 is left out here as in the notch (2026-11-26 review).
+        let settings = AppSettings.shared
+        let showClaudeSide = settings.showSourceClaudeCode, showCodex = settings.showSourceCodex
+        let claudeManager = ClaudeCodeManager.shared
+        let questions = (showClaudeSide ? claudeManager.sessionsAwaitingInput.count : 0)
+            + (showCodex ? CodexManager.shared.pendingInputRequests.count : 0)
         if questions > 0 { return .awaitingAnswer(questions) }
-        let permissions = ClaudeCodeManager.shared.sessionsNeedingPermission.count
+        let permissions = showClaudeSide ? claudeManager.sessionsNeedingPermission.count : 0
         if permissions > 0 { return .needsPermission(permissions) }
-        let claude = ClaudeCodeManager.shared.sessionStates.values.filter(\.isActive).count
-        let codex = CodexManager.shared.sessionStates.values.filter(\.isActive).count
-        let count = claude + codex
-        return count > 0 ? .working(claude: claude > 0, codex: codex > 0, count: count) : .idle
+        // Each active row told agy or Claude by its own id, listed in availableSessions yet or not.
+        let workingIds = showClaudeSide ? claudeManager.sessionStates.filter { $0.value.isActive }.map(\.key) : []
+        let codex = showCodex ? CodexManager.shared.sessionStates.values.filter(\.isActive).count : 0
+        let count = workingIds.count + codex
+        let mix = AgentMix(workingIds: workingIds, isAgyId: ClaudeSession.isAgyId, codex: codex > 0)
+        return count > 0 ? .working(mix, count: count) : .idle
     }
 
     var label: String {
         switch self {
         case .idle: return L("대기 중", "Idle")
-        case .working(_, _, let count): return L("작업 중 · \(count)", "Working · \(count)")
+        case .working(_, let count): return L("작업 중 · \(count)", "Working · \(count)")
         case .needsPermission(let count): return L("권한 승인 대기 · \(count)", "Waiting for permission · \(count)")
         case .awaitingAnswer(let count): return L("답변 대기 · \(count)", "Waiting for your answer · \(count)")
         }
@@ -33,13 +41,29 @@ enum MenuBarActivity: Equatable {
         return "wand.and.stars"
     }
 
-    /// Claude is orange, Codex blue, both at once a blend of the two; waiting is red.
+    static let geminiTint = Color(red: 0.06, green: 0.84, blue: 0.63)
+    static let geminiBrightTint = Color(red: 0.36, green: 0.95, blue: 0.78)
+
+    /// Claude is orange, Codex blue, Gemini green; two at once a blend of the two; waiting is red.
     var tints: [Color] {
         switch self {
         case .idle: return [.secondary]
-        case .working(let claude, let codex, _):
-            if claude && codex { return [.orange, .blue] }
-            return claude ? [.orange, .pink] : [.blue, .cyan]
+        case .working(let mix, _):
+            let agents = mix.menuBarAgents
+            if agents.count >= 2 {
+                return agents.map { agent -> Color in
+                    switch agent {
+                    case .claude: return .orange
+                    case .codex: return .blue
+                    case .gemini: return Self.geminiTint
+                    }
+                }
+            }
+            switch agents.first {
+            case .gemini: return [Self.geminiTint, Self.geminiBrightTint]
+            case .codex: return [.blue, .cyan]
+            default: return [.orange, .pink]
+            }
         case .needsPermission, .awaitingAnswer: return [.red]
         }
     }
@@ -84,7 +108,9 @@ struct AgentMenuBarContentView: View {
 
                     Spacer()
 
-                    Text("Claude \(claudeCodeManager.availableSessions.count) · Codex \(codexManager.availableSessions.count)")
+                    Text(AgentSessionCounts(
+                        claudeManagerIsAgy: settings.showSourceClaudeCode ? claudeCodeManager.availableSessions.map(\.isAgy) : [],
+                        codex: settings.showSourceCodex ? codexManager.availableSessions.count : 0).summary)
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                 }
@@ -137,6 +163,15 @@ struct AgentMenuBarContentView: View {
                     } else {
                         hint(L("Codex 사용량", "Codex usage"), L("Codex 세션에서 한도 정보가 수신되면 표시됩니다.", "Appears once a Codex session reports its limits."))
                     }
+                }
+            }
+
+            if let gemini = ClangNotchContentView.GeminiUsageStore.shared.snapshot, gemini.hasData {
+                MenuSection {
+                    ClangNotchContentView.GeminiUsageNotchSection(
+                        snapshot: gemini,
+                        onRefresh: ClangNotchContentView.GeminiUsageStore.shared.reload
+                    )
                 }
             }
 

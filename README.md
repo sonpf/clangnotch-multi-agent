@@ -1,3 +1,12 @@
+> **Fork Notice (Multi-Agent & Interactive Notch Enhancements — MIT License):**
+> This fork of [Clang-error/clangnotch](https://github.com/Clang-error/clangnotch) (`v1.4.1-beta.4`) extends the macOS notch monitor for multi-agent CLI workflows (Claude Code, Codex, and Gemini CLI) with interactive Q&A and automated regression checks.
+>
+> - **3-Agent Split & Mixing (`AgentMix.swift`):** Separates Claude Code, Codex, and Gemini CLI sessions across the closed-notch wings, expanded summary bar, menu bar icon gradient, and `NEEDS YOU` cards.
+> - **Interactive Notch Q&A & IME Protection (`CodexQuestionRoute.swift`, `CodexTerminalInput.swift`, `NotchTextField.swift`):** Routes terminal async questions cleanly via native queue delivery, supports mixed multiple-choice + free-text responses for both Claude Code (PreToolUse `/question-hook`) and Codex, and prevents SwiftUI binding overwrites from breaking Korean IME marked text composition.
+> - **Question Revival (`QuestionRevival.swift`):** Automatically revives unanswered questions after transient completion/permission/tethering notices dismiss, without clobbering active prompts or replaying duplicate alert sounds.
+> - **Privacy-Safe Release Decision Logging (`NotchDecisionLog.swift`):** Logs state transitions to a `0600` rotating log with allowlisted codes and truncated IDs only (zero prompt/answer/path text).
+> - **Closed-Notch Media Text (`ClosedMediaText.swift`) & Regression Suite (`tests/`):** Adds track title/artist display and progress bar on the closed notch plus standalone Swift/Python regression checks for layout, IME composition, keyboard focus, question revival, routing, and hooks.
+
 <p align="center">
   <img src="icon.png" width="128" alt="ClangNotch icon">
 </p>
