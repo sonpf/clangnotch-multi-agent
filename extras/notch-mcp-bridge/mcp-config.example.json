@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "notch_question": {
+      "command": "python3",
+      "args": [
+        "/path/to/clangnotch-multi-agent/extras/notch-mcp-bridge/agy_notch_mcp.py"
+      ]
+    }
+  }
+}
